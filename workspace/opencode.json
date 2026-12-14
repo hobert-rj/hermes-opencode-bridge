@@ -10,22 +10,15 @@
       "effect": "deny"
     }
   ],
-  "agents": {
-    "title": {
-      "model": "opencode/deepseek-v4.1-flash-free"
-    },
-    "summary": {
-      "model": "opencode/deepseek-v4.1-flash-free"
-    },
-    "compaction": {
-      "model": "opencode/deepseek-v4.1-flash-free"
-    }
-  },
   "permissions": [
     {
       "action": "*",
       "resource": "*",
       "effect": "deny"
     }
-  ]
+  ],
+  "compaction": {
+    "auto": false,
+    "background": false
+  }
 }
