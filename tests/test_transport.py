@@ -265,10 +265,14 @@ class StdioTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.complete(self.use("invalid-json"))
 
-    def test_vendor_error_text_is_not_logged_or_echoed(self):
+    def test_vendor_error_is_surfaced_sanitized(self):
         with self.assertRaises(RuntimeError) as caught:
             self.complete(self.use("rpc-error"))
-        self.assertNotIn("TEST_SENSITIVE_TEXT", str(caught.exception))
+        text = str(caught.exception)
+        self.assertIn("-32603", text)
+        self.assertIn("Free usage limit reached", text)
+        self.assertNotIn("TESTSECRET", text)
+        self.assertNotIn("example.test", text)
 
     def test_timeout_reaps_owned_process(self):
         item = self.use("slow")

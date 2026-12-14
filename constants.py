@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .launcher import resolve_opencode
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 PROVIDER = "opencode-bridge"
 DISPLAY_NAME = "OpenCode Bridge (ACP)"
 BASE_URL = "acp://opencode-bridge"

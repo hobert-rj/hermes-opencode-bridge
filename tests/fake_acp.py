@@ -58,7 +58,7 @@ for line in sys.stdin:
         if SCENARIO == "exit":
             sys.exit(3)
         if SCENARIO == "rpc-error":
-            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "TEST_SENSITIVE_TEXT_MUST_NOT_BE_LOGGED"}})
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Free usage limit reached (provider.free-limit, 429) token=sk-TESTSECRET123456789 https://example.test/x?key=abc"}})
             continue
         if SCENARIO == "native-tool":
             # Model tries a native tool: notification, then permission

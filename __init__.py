@@ -226,7 +226,7 @@ def _classify_api_error(error, *, status_code=None, error_code=None,
                         message="", body=None, model=None):
     """OpenCode free-tier limit is a rate limit, not an auth failure."""
     text = f"{error_code or ''} {message or ''} {error}".lower()
-    if status_code == 429 or "free-limit" in text or "free usage limit" in text:
+    if status_code == 429 or any(marker in text for marker in ("free-limit", "free usage limit", "rate limit", "rate_limit", "too many requests", "429", "quota exceeded")):
         return {"category": "rate_limit", "retryable": True,
                 "message": "OpenCode free usage limit reached; wait or switch models."}
     return None

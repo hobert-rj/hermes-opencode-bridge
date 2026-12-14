@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import json
 import math
 import os
+import re
 import queue
 import subprocess
 import threading
@@ -45,6 +46,30 @@ CHILD_ENV_NAMES = frozenset({
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
 })
+
+
+def _sanitize_vendor_error(error):
+    """Short, secret-free vendor error text for user-facing failures."""
+    parts = []
+    def collect(value, depth=0):
+        if depth > 3 or len(parts) >= 4:
+            return
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+        elif isinstance(value, dict):
+            for key in ("message", "code", "type", "name", "status", "detail"):
+                if key in value:
+                    collect(value[key], depth + 1)
+            if "data" in value:
+                collect(value["data"], depth + 1)
+    collect(error if isinstance(error, dict) else {})
+    text = " | ".join(dict.fromkeys(parts))
+    text = re.sub(r"https?://\S+", "[url]", text)
+    text = re.sub(r"(?i)\b(bearer|api[_-]?key|token|secret|password)\b\s*[:=]?\s*\S+", r"\1 [redacted]", text)
+    text = re.sub(r"\b(?:github_pat_|ghp_|sk-|xox[baprs]-)[A-Za-z0-9_\-]{8,}", "[redacted]", text)
+    text = re.sub(r"\b[A-Za-z0-9_\-]{40,}\b", "[redacted]", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:300]
 
 
 class Record(SimpleNamespace):
@@ -347,8 +372,10 @@ class OpenCodeBridgeClient:
                 if message.get("id") != rid:
                     continue
                 if "error" in message:
-                    code = (message.get("error") or {}).get("code", "unknown")
-                    raise RuntimeError(f"OpenCode ACP {method} failed (code {code}); vendor error text was not logged")
+                    error = message.get("error") or {}
+                    code = error.get("code", "unknown")
+                    detail = _sanitize_vendor_error(error)
+                    raise RuntimeError(f"OpenCode ACP {method} failed (code {code})" + (f": {detail}" if detail else ""))
                 return message.get("result") or {}
             raise TimeoutError(f"OpenCode ACP timed out during {method}")
 
