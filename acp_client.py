@@ -384,7 +384,12 @@ class OpenCodeBridgeClient:
             update = (message.get("params") or {}).get("update") or {}
             kind = update.get("sessionUpdate")
             if kind in ("tool_call", "tool_call_update"):
-                raise RuntimeError("OpenCode attempted a native tool; this bridge only permits Hermes-dispatched tools")
+                # Notification only: native execution stays blocked by the
+                # workspace deny policy, cancelled permission requests, and
+                # refused file/terminal operations below. Aborting here
+                # kills the whole request when the model merely tries a
+                # native tool before falling back to text/envelope.
+                return
             sink = {"agent_message_chunk": text_parts, "agent_thought_chunk": reasoning_parts}.get(kind)
             content = update.get("content") or {}
             if sink is not None and isinstance(content, dict) and isinstance(content.get("text"), str):

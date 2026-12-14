@@ -61,8 +61,14 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "TEST_SENSITIVE_TEXT_MUST_NOT_BE_LOGGED"}})
             continue
         if SCENARIO == "native-tool":
+            # Model tries a native tool: notification, then permission
+            # request (must be cancelled, never approved), then it falls
+            # back to normal text. Bridge must not abort.
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "native read"}}})
-            continue
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "status": "failed"}}})
+            send({"jsonrpc": "2.0", "id": "server-perm", "method": "session/request_permission", "params": {}})
+            reply = json.loads(sys.stdin.readline())
+            assert reply["result"]["outcome"]["outcome"] == "cancelled"
         if SCENARIO == "denied-requests":
             for index, operation in enumerate(("session/request_permission", "fs/read_text_file", "fs/write_text_file", "terminal/create")):
                 send({"jsonrpc": "2.0", "id": "server-" + str(index), "method": operation, "params": {}})

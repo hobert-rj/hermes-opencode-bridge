@@ -244,9 +244,11 @@ class StdioTests(unittest.TestCase):
     def test_native_requests_are_denied(self):
         self.assertEqual(self.complete(self.use("denied-requests")).choices[0].message.content, "FAKE_ACP_OK")
 
-    def test_native_tool_notification_fails_closed(self):
-        with self.assertRaisesRegex(RuntimeError, "attempted a native tool"):
-            self.complete(self.use("native-tool"))
+    def test_native_tool_attempt_does_not_abort_or_execute(self):
+        # Native tool notification + permission request: permission is
+        # cancelled (asserted in fake_acp), request continues to text.
+        result = self.complete(self.use("native-tool"))
+        self.assertEqual(result.choices[0].message.content, "FAKE_ACP_OK")
 
     def test_empty_response_is_not_success(self):
         with self.assertRaisesRegex(RuntimeError, "no assistant text"):

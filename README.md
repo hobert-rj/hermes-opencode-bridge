@@ -13,7 +13,7 @@ You install the OpenCode CLI yourself and authenticate it yourself (`opencode au
 ## What is different?
 
 - The official installed `opencode acp` process makes model requests. The plugin does not imitate OpenCode HTTP headers or access its inference API directly.
-- OpenCode runs its normal **Build** agent in the included restricted workspace. Its native tools are denied by workspace policy; ACP file/terminal requests are rejected and permissions are cancelled. A reported native tool call aborts the request.
+- OpenCode runs its normal **Build** agent in the included restricted workspace. Its native tools are denied by workspace policy; ACP file/terminal requests are rejected and permissions are cancelled. A reported native tool attempt does not abort the request: execution stays denied and the model can fall back to text or a Hermes tool envelope.
 - Hermes tool schemas and replayed tool results travel as text. Explicit `<hermes_tool_call>` envelopes are parsed into structural OpenAI-style calls, which **Hermes** validates and executes. The plugin never executes tool commands itself.
 - Every model in the CLI's live catalog can be requested — free and paid. The exact requested model must be present in that catalog and confirmed selected before a prompt is sent; selection failure never continues on a different model.
 - The transport is **Python standard library only**, with no private Hermes imports, monkey-patches, HTTP listeners, telemetry, Node/npm dependency of its own, or self-updater. OpenCode itself remains a separately installed runtime dependency.
