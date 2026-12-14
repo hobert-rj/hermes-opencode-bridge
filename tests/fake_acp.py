@@ -1,5 +1,7 @@
 """Synthetic ACP server for offline tests. Never calls a model or reads user data."""
 import io
+import os
+import uuid
 import json
 import subprocess
 import sys
@@ -18,6 +20,13 @@ if SCENARIO == "descendant":
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
 
+
+SESSION_ID = "fake-" + uuid.uuid4().hex[:8]
+LOG = os.environ.get("FAKE_ACP_LOG")
+def log(record):
+    if LOG:
+        with open(LOG, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
 
 def send(message):
     print(json.dumps(message), flush=True)
@@ -45,7 +54,12 @@ for line in sys.stdin:
             continue
         result = {"protocolVersion": 1, "agentCapabilities": {}}
     elif method == "session/new":
-        result = {"sessionId": "fake-session", "configOptions": config()}
+        result = {"sessionId": SESSION_ID, "configOptions": config()}; log({"event": "session/new", "session": SESSION_ID})
+    elif method == "session/fork":
+        result = {"sessionId": SESSION_ID + "-fork", "configOptions": config()}
+        log({"event": "session/fork", "session": SESSION_ID + "-fork", "from": request["params"]["sessionId"]})
+    elif method in ("session/close", "session/delete"):
+        result = {}; log({"event": method, "session": request["params"]["sessionId"]})
     elif method == "session/set_config_option":
         params = request["params"]
         if not ((SCENARIO == "unconfirmed-model" and params["configId"] == "model")
@@ -53,6 +67,9 @@ for line in sys.stdin:
             values[params["configId"]] = params["value"]
         result = {"configOptions": config()}
     elif method == "session/prompt":
+        log({"event": "prompt", "session": request["params"]["sessionId"],
+             "chars": len(request["params"]["prompt"][0]["text"]),
+             "text": request["params"]["prompt"][0]["text"]})
         if SCENARIO == "slow":
             time.sleep(30)
         if SCENARIO == "exit":

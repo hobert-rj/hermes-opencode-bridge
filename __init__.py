@@ -125,13 +125,22 @@ class OpenCodeBridgeProfile(ProviderProfile):
         """Forward Hermes' thinking level to the ACP client as a top-level
         `reasoning_effort`; the client maps it onto OpenCode's `effort`
         config option. Unset stays unset (OpenCode's default applies)."""
+        extras = {}
+        # Main-conversation identity for ACP session reuse. Aux calls do
+        # not pass these (auxiliary_client omits them), so aux/stateless
+        # work never joins a pooled main session.
+        if context.get("session_id"):
+            extras["hermes_session_id"] = str(context["session_id"])
+        if context.get("cache_scope_id"):
+            extras["hermes_cache_scope_id"] = str(context["cache_scope_id"])
         if isinstance(reasoning_config, dict):
             if reasoning_config.get("enabled") is False:
-                return {}, {"reasoning_effort": "none"}
+                extras["reasoning_effort"] = "none"
+                return {}, extras
             effort = str(reasoning_config.get("effort") or "").strip().lower()
             if effort:
-                return {}, {"reasoning_effort": effort}
-        return {}, {}
+                extras["reasoning_effort"] = effort
+        return {}, extras
 
     def resolve_aux_model(self, *, vision=False):
         """Live cheap model for auxiliary tasks; text-only, so no vision."""

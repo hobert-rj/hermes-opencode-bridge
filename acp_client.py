@@ -4,6 +4,7 @@ The operator selects the OpenCode CLI (or its Windows batch launcher). All host
 work is returned as remote tool calls; this module never executes model tools.
 """
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -236,6 +237,35 @@ def render_prompt(messages, tools=None, tool_choice=None):
     return "\n\n".join(parts)
 
 
+def _canonical_messages(messages):
+    return [json.dumps({k: m.get(k) for k in ("role", "content", "tool_calls", "tool_call_id")},
+                        sort_keys=True, ensure_ascii=False, default=str)
+            for m in messages or []]
+
+
+def _hash_json(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def render_delta(messages):
+    """Delta prompt for a reused ACP session: contract/tools/transcript
+    already live in the session; only new messages travel."""
+    parts = ["Continue the same Hermes conversation. Remote tool protocol unchanged: "
+             "emit <hermes_tool_call> envelope as final TEXT to request a Hermes tool; "
+             "native OpenCode tools stay blocked."]
+    for message in messages or []:
+        role = str(message.get("role", "context"))
+        label = role.capitalize()
+        if role == "tool":
+            label += " result for " + str(message.get("tool_call_id", "unknown"))
+        content = render_content(message.get("content"))
+        if content:
+            parts.append(label + ":\n" + content)
+        if message.get("tool_calls"):
+            parts.append("Assistant's prior remote tool requests:\n" + json.dumps(message["tool_calls"], ensure_ascii=False))
+    return "\n\n".join(parts)
+
+
 def parse_tool_calls(text, tools=None, tool_choice=None):
     allowed = {item["function"]["name"] for item in tools or []
                if isinstance(item, dict) and isinstance(item.get("function"), dict)
@@ -275,6 +305,173 @@ def parse_tool_calls(text, tools=None, tool_choice=None):
     return calls, "\n".join(part.strip() for part in prose if part.strip())
 
 
+class _Connection:
+    """One opencode acp subprocess + one ACP session. Reusable across
+    prompts (pool) or one-shot (discovery/aux)."""
+    def __init__(self, client, timeout_seconds):
+        if client._cancelled.is_set():
+            raise RuntimeError("OpenCode ACP request was cancelled")
+        self.client = client
+        try:
+            self.owner = ProcessTree(client.command, client.args, cwd=client.workspace, env=child_environment())
+        except OSError as exc:
+            raise RuntimeError(f"Could not launch/contain OpenCode ACP executable {client.command!r}; "
+                               "check its installation or set HERMES_OPENCODE_ACP_COMMAND to its absolute path") from exc
+        self.proc = self.owner.proc
+        with client._lock:
+            client._processes.add(self.owner)
+            client.is_closed = False
+        self.inbox = queue.Queue()
+        self.sequence = 0
+        self.dead = False
+        def pump():
+            try:
+                while True:
+                    line = self.proc.stdout.readline(MAX_FRAME + 1)
+                    if not line:
+                        self.inbox.put(RuntimeError("OpenCode ACP exited before replying"))
+                        return
+                    if len(line) > MAX_FRAME:
+                        raise ValueError("OpenCode ACP response exceeded the frame limit")
+                    message = json.loads(line)
+                    if not isinstance(message, dict):
+                        raise ValueError("OpenCode ACP emitted a non-object frame")
+                    self.inbox.put(message)
+            except Exception as exc:
+                self.inbox.put(exc)
+        def discard_stderr():
+            while self.proc.stderr.read(4096):
+                pass
+        self.readers = [threading.Thread(target=pump, daemon=True),
+                        threading.Thread(target=discard_stderr, daemon=True)]
+        for reader in self.readers:
+            reader.start()
+        try:
+            self.request("initialize", {"protocolVersion": 1,
+                    "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+                    "clientInfo": {"name": "hermes-opencode-bridge", "version": VERSION}}, timeout_seconds)
+            self.session = self.request("session/new", {"cwd": client.workspace, "mcpServers": []}, timeout_seconds)
+            if not isinstance(self.session.get("sessionId"), str) or not self.session["sessionId"]:
+                raise RuntimeError("OpenCode ACP did not return a session ID")
+            self.sid = self.session["sessionId"]
+        except BaseException:
+            self.close()
+            raise
+
+    def send(self, message):
+        if self.client._cancelled.is_set():
+            raise RuntimeError("OpenCode ACP request was cancelled")
+        wire = json.dumps(message, ensure_ascii=False)
+        if len(wire.encode("utf-8")) > MAX_FRAME:
+            raise ValueError("OpenCode ACP request exceeded the frame limit")
+        self.proc.stdin.write(wire + "\n")
+        self.proc.stdin.flush()
+
+    def request(self, method, params, timeout_seconds, *, text_parts=None, reasoning_parts=None):
+        if self.dead or self.proc.poll() is not None:
+            self.dead = True
+            raise RuntimeError("OpenCode ACP exited before replying")
+        deadline = time.monotonic() + effective_timeout(timeout_seconds)
+        self.sequence += 1
+        rid = self.sequence
+        self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        while time.monotonic() < deadline:
+            if self.client._cancelled.is_set():
+                raise RuntimeError("OpenCode ACP request was cancelled")
+            try:
+                message = self.inbox.get(timeout=min(0.1, max(0.001, deadline - time.monotonic())))
+            except queue.Empty:
+                continue
+            if isinstance(message, BaseException):
+                self.dead = True
+                raise RuntimeError(str(message)) from message
+            if isinstance(message.get("method"), str):
+                OpenCodeBridgeClient._server_message(message, self.send, text_parts, reasoning_parts)
+                continue
+            if message.get("id") != rid:
+                continue
+            if "error" in message:
+                error = message.get("error") or {}
+                code = error.get("code", "unknown")
+                detail = _sanitize_vendor_error(error)
+                raise RuntimeError(f"OpenCode ACP {method} failed (code {code})" + (f": {detail}" if detail else ""))
+            return message.get("result") or {}
+        raise TimeoutError(f"OpenCode ACP timed out during {method}")
+
+    def close(self):
+        if getattr(self, "dead", False) and getattr(self, "_closed", False):
+            return
+        self._closed = True
+        self.dead = True
+        try:
+            self.owner.stop()
+            self.owner.close()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.owner.stop(force=True)
+                self.proc.wait(timeout=2)
+            for reader in self.readers:
+                reader.join(timeout=1)
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                stream.close()
+        except Exception:
+            pass
+        with self.client._lock:
+            self.client._processes.discard(self.owner)
+            if not self.client._processes:
+                self.client.is_closed = True
+
+
+_FORK_SIGNATURES = (
+    "Review the conversation above and consider saving to memory",
+    "Review the conversation above and update the skill library",
+    "Review the conversation above and update two things",
+    "Answer ONLY the side question, using the conversation above as context",
+)
+
+def _is_fork_request(messages):
+    """Hermes cache-parity fork (bg-review/btw/refine): same scope/tools,
+    snapshot + signature prompt. Must fork, never pollute main session."""
+    for message in messages:
+        if message.get("role") == "user":
+            text = render_content(message.get("content"))
+            if any(sig in text for sig in _FORK_SIGNATURES):
+                return True
+    return False
+
+
+class _Pooled:
+    def __init__(self, conn, model, effort):
+        self.conn, self.model, self.effort = conn, model, effort
+        self.lock = threading.Lock()
+        self.sent = []          # canonical messages already in session
+        self.last_answer = ""
+        self.last_used = time.monotonic()
+
+
+# Module-global: Hermes creates a fresh client per request (shared=False),
+# so the pool must outlive client instances. Bridge sees only ids +
+# transcript (never Hermes commands): /new changes scope -> new pooled
+# session naturally; undo/retry/compress diverge -> prefix rule resyncs.
+# Background review / /btw / refine share scope+tools byte-identically
+# (Hermes cache-parity fork), so they are detected by prompt signature
+# and run on an ACP session/fork, never delta-appended to main.
+_POOL = {}
+_POOL_LOCK = threading.Lock()
+_POOL_MAX = 8
+_POOL_IDLE_SECONDS = 1800.0
+
+
+def _pool_reap_locked(now=None):
+    now = now or time.monotonic()
+    for key in [k for k, v in _POOL.items() if now - v.last_used > _POOL_IDLE_SECONDS]:
+        _POOL.pop(key).conn.close()
+    while len(_POOL) > _POOL_MAX:
+        oldest = min(_POOL, key=lambda k: _POOL[k].last_used)
+        _POOL.pop(oldest).conn.close()
+
+
 class OpenCodeBridgeClient:
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
@@ -303,104 +500,14 @@ class OpenCodeBridgeClient:
 
     @contextmanager
     def _session(self, timeout_seconds):
-        timeout_seconds = effective_timeout(timeout_seconds)
         if self._cancelled.is_set():
             raise RuntimeError("OpenCode ACP request was cancelled")
+        conn = _Connection(self, timeout_seconds)
         try:
-            owner = ProcessTree(self.command, self.args, cwd=self.workspace, env=child_environment())
-        except OSError as exc:
-            raise RuntimeError(f"Could not launch/contain OpenCode ACP executable {self.command!r}; "
-                               "check its installation or set HERMES_OPENCODE_ACP_COMMAND to its absolute path") from exc
-        proc = owner.proc
-        with self._lock:
-            self._processes.add(owner)
-            self.is_closed = False
-        inbox = queue.Queue()
-        deadline = time.monotonic() + effective_timeout(timeout_seconds)
-        sequence = 0
-
-        def pump():
-            try:
-                while True:
-                    line = proc.stdout.readline(MAX_FRAME + 1)
-                    if not line:
-                        inbox.put(RuntimeError("OpenCode ACP exited before replying"))
-                        return
-                    if len(line) > MAX_FRAME:
-                        raise ValueError("OpenCode ACP response exceeded the frame limit")
-                    message = json.loads(line)
-                    if not isinstance(message, dict):
-                        raise ValueError("OpenCode ACP emitted a non-object frame")
-                    inbox.put(message)
-            except Exception as exc:
-                inbox.put(exc)
-
-        def discard_stderr():
-            while proc.stderr.read(4096):
-                pass  # never persist vendor stderr, which may contain sensitive data
-
-        readers = [threading.Thread(target=pump, daemon=True), threading.Thread(target=discard_stderr, daemon=True)]
-        for reader in readers:
-            reader.start()
-
-        def send(message):
-            if self._cancelled.is_set():
-                raise RuntimeError("OpenCode ACP request was cancelled")
-            wire = json.dumps(message, ensure_ascii=False)
-            if len(wire.encode("utf-8")) > MAX_FRAME:
-                raise ValueError("OpenCode ACP request exceeded the frame limit")
-            proc.stdin.write(wire + "\n")
-            proc.stdin.flush()
-
-        def request(method, params, *, text_parts=None, reasoning_parts=None):
-            nonlocal sequence
-            sequence += 1
-            rid = sequence
-            send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-            while time.monotonic() < deadline:
-                if self._cancelled.is_set():
-                    raise RuntimeError("OpenCode ACP request was cancelled")
-                try:
-                    message = inbox.get(timeout=min(0.1, max(0.001, deadline - time.monotonic())))
-                except queue.Empty:
-                    continue
-                if isinstance(message, BaseException):
-                    raise RuntimeError(str(message)) from message
-                if isinstance(message.get("method"), str):
-                    self._server_message(message, send, text_parts, reasoning_parts)
-                    continue
-                if message.get("id") != rid:
-                    continue
-                if "error" in message:
-                    error = message.get("error") or {}
-                    code = error.get("code", "unknown")
-                    detail = _sanitize_vendor_error(error)
-                    raise RuntimeError(f"OpenCode ACP {method} failed (code {code})" + (f": {detail}" if detail else ""))
-                return message.get("result") or {}
-            raise TimeoutError(f"OpenCode ACP timed out during {method}")
-
-        try:
-            request("initialize", {"protocolVersion": 1,
-                    "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
-                    "clientInfo": {"name": "hermes-opencode-bridge", "version": VERSION}})
-            session = request("session/new", {"cwd": self.workspace, "mcpServers": []})
-            if not isinstance(session.get("sessionId"), str) or not session["sessionId"]:
-                raise RuntimeError("OpenCode ACP did not return a session ID")
-            yield session, request
+            yield conn.session, lambda m, p, **kw: conn.request(m, p, timeout_seconds, **kw)
         finally:
-            owner.stop()
-            owner.close()  # closing the Windows job also kills remaining descendants
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                owner.stop(force=True)
-                proc.wait(timeout=2)
-            for reader in readers:
-                reader.join(timeout=1)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                stream.close()
+            conn.close()
             with self._lock:
-                self._processes.discard(owner)
                 if not self._processes:
                     self.is_closed = True
 
@@ -482,55 +589,162 @@ class OpenCodeBridgeClient:
                 efforts[model] = (("none",) + variants) if variants and "none" not in variants else variants
             return models, efforts, labels
 
+    def _configure(self, conn, model, effort, timeout_seconds):
+        """Confirm mode+exact model+effort on a session before any prompt."""
+        session, sid = conn.session, conn.sid
+        mode = config_option(session, "mode", BRIDGE_MODE)
+        chosen = config_option(session, "model", model)
+        confirmed = session
+        for option, value in ((mode, BRIDGE_MODE), (chosen, model)):
+            result = conn.request("session/set_config_option",
+                                  {"sessionId": sid, "configId": option["id"], "value": value}, timeout_seconds)
+            if selected_value(result, option["id"]) != value:
+                raise RuntimeError(f"OpenCode did not confirm requested {option['id']}={value!r}; no prompt was sent")
+            confirmed = result
+        option = effort_option(confirmed)
+        if option is None and not confirmed.get("configOptions"):
+            option = effort_option(session)
+        variant = clamp_effort(effort, options(option)) if option else None
+        if variant is not None and selected_value(confirmed, option["id"]) != variant:
+            result = conn.request("session/set_config_option",
+                                  {"sessionId": sid, "configId": option["id"], "value": variant}, timeout_seconds)
+            if selected_value(result, option["id"]) != variant:
+                raise RuntimeError(f"OpenCode did not confirm requested {option['id']}={variant!r} "
+                                   f"(Hermes reasoning effort {effort!r}); no prompt was sent")
+        return variant
+
+    @staticmethod
+    def _prompt_on(conn, prompt, timeout_seconds, sid=None):
+        text, reasoning = [], []
+        conn.request("session/prompt", {"sessionId": sid or conn.sid, "prompt": [{"type": "text", "text": prompt}]},
+                     timeout_seconds, text_parts=text, reasoning_parts=reasoning)
+        answer = "".join(text)
+        if not answer.strip():
+            raise RuntimeError("OpenCode returned no assistant text; not treating this as success")
+        return answer, "".join(reasoning)
+
     def _run_prompt(self, prompt, *, model, timeout_seconds, effort=None):
         canonical = decode_model_id(model)
         if not canonical:
             raise ValueError(f"OpenCode Bridge cannot parse model id: {model!r}")
-        model = canonical
-        with self._session(timeout_seconds) as (session, request):
-            sid = session["sessionId"]
-            # Validate both selections before sending any prompt. A failed model
-            # selection must never continue on a different model than requested.
-            mode = config_option(session, "mode", BRIDGE_MODE)
-            chosen = config_option(session, "model", model)
-            confirmed = session
-            for option, value in ((mode, BRIDGE_MODE), (chosen, model)):
-                result = request("session/set_config_option", {"sessionId": sid, "configId": option["id"], "value": value})
-                if selected_value(result, option["id"]) != value:
-                    raise RuntimeError(f"OpenCode did not confirm requested {option['id']}={value!r}; no prompt was sent")
-                confirmed = result
-            # Thinking level: the effort select in the model-confirmation
-            # result describes the model now in force (session/new's described
-            # the directory default). Clamp Hermes' level onto its variants;
-            # a model with no variants advertises no select and keeps its own
-            # default instead of failing the turn.
-            option = effort_option(confirmed)
-            if option is None and not confirmed.get("configOptions"):
-                # Older servers may confirm without echoing the option list;
-                # only then fall back to session/new's list.
-                option = effort_option(session)
-            variant = clamp_effort(effort, options(option)) if option else None
-            if variant is not None and selected_value(confirmed, option["id"]) != variant:
-                result = request("session/set_config_option",
-                                 {"sessionId": sid, "configId": option["id"], "value": variant})
-                if selected_value(result, option["id"]) != variant:
-                    raise RuntimeError(
-                        f"OpenCode did not confirm requested {option['id']}={variant!r} "
-                        f"(Hermes reasoning effort {effort!r}); no prompt was sent")
-            text, reasoning = [], []
-            request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
-                    text_parts=text, reasoning_parts=reasoning)
-            answer = "".join(text)
-            if not answer.strip():
-                raise RuntimeError("OpenCode returned no assistant text; not treating this as success")
-            return answer, "".join(reasoning)
+        conn = _Connection(self, timeout_seconds)
+        try:
+            self._configure(conn, canonical, effort, timeout_seconds)
+            return self._prompt_on(conn, prompt, timeout_seconds)
+        finally:
+            conn.close()
+
+    def _run_forked(self, pooled, delta, timeout_seconds):
+        """ACP session/fork from main: warm prefix/affinity, main intact."""
+        conn = pooled.conn
+        forked = conn.request("session/fork", {"sessionId": conn.sid, "cwd": self.workspace, "mcpServers": []}, timeout_seconds)
+        fork_sid = forked.get("sessionId")
+        if not fork_sid:
+            raise RuntimeError("OpenCode ACP fork returned no session ID")
+        try:
+            return self._prompt_on(conn, render_delta(delta), timeout_seconds, sid=fork_sid)
+        finally:
+            for method in ("session/close", "session/delete"):
+                try:
+                    conn.request(method, {"sessionId": fork_sid}, min(timeout_seconds, 10))
+                except Exception:
+                    pass
+
+    def _run_pooled(self, *, model, messages, tools, tool_choice, timeout_seconds, effort, scope):
+        """Persistent session per conversation; delta prompts after first.
+
+        Reuse only when incoming transcript extends exactly what the
+        session already saw (canonical prefix match) and the leading new
+        assistant message matches the session's last answer. Any
+        divergence (edit, compaction, background-review fork, model or
+        tools change via key) falls back to a stateless full resend and
+        never pollutes or evicts the main session.
+        """
+        canonical_model = decode_model_id(model)
+        if not canonical_model:
+            raise ValueError(f"OpenCode Bridge cannot parse model id: {model!r}")
+        key = (self.command, tuple(self.args), self.workspace,
+               os.environ.get("HERMES_HOME", ""), scope, canonical_model, effort or "",
+               _hash_json(tools), _hash_json(tool_choice))
+        incoming = _canonical_messages(messages)
+        with _POOL_LOCK:
+            _pool_reap_locked()
+            pooled = _POOL.get(key)
+        if pooled is not None:
+            with pooled.lock:
+                delta = None
+                if (not pooled.conn.dead and len(incoming) > len(pooled.sent)
+                        and incoming[:len(pooled.sent)] == pooled.sent):
+                    rest = list(messages[len(pooled.sent):])
+                    if rest and rest[0].get("role") == "assistant":
+                        said = render_content(rest[0].get("content")).strip()
+                        if said and pooled.last_answer.strip() and said not in pooled.last_answer and pooled.last_answer.strip() not in said:
+                            rest = None  # divergent fork
+                        else:
+                            rest = rest[1:]
+                    delta = rest
+                if delta and _is_fork_request(delta):
+                    try:
+                        return self._run_forked(pooled, delta, timeout_seconds)
+                    except RuntimeError:
+                        if pooled.conn.dead:
+                            raise
+                        # Fork unavailable: stateless full resend, never main.
+                        return self._run_prompt(render_prompt(messages, tools, tool_choice),
+                                                model=model, timeout_seconds=timeout_seconds, effort=effort)
+                if delta:
+                    try:
+                        answer, reasoning = self._prompt_on(pooled.conn, render_delta(delta), timeout_seconds)
+                    except RuntimeError:
+                        if not pooled.conn.dead:
+                            raise
+                        with _POOL_LOCK:
+                            _POOL.pop(key, None)
+                        pooled.conn.close()
+                    else:
+                        pooled.sent = incoming
+                        pooled.last_answer = answer
+                        pooled.last_used = time.monotonic()
+                        return answer, reasoning
+                elif delta is not None and not delta:
+                    pass  # nothing new: fall through to stateless
+                else:
+                    # Divergence: stateless full resend, main session intact.
+                    return self._run_prompt(render_prompt(messages, tools, tool_choice),
+                                            model=model, timeout_seconds=timeout_seconds, effort=effort)
+        # First call for this conversation (or pooled process died).
+        conn = _Connection(self, timeout_seconds)
+        try:
+            self._configure(conn, canonical_model, effort, timeout_seconds)
+            answer, reasoning = self._prompt_on(
+                conn, render_prompt(messages, tools, tool_choice), timeout_seconds)
+        except BaseException:
+            conn.close()
+            raise
+        pooled = _Pooled(conn, canonical_model, effort)
+        pooled.sent, pooled.last_answer = incoming, answer
+        with _POOL_LOCK:
+            old = _POOL.pop(key, None)
+            _POOL[key] = pooled
+            _pool_reap_locked()
+        if old is not None:
+            old.conn.close()
+        return answer, reasoning
 
     def _create_chat_completion(self, *, model=None, messages=None, tools=None, tool_choice=None,
                                 timeout=None, stream=False, **kwargs):
         model = model or DEFAULT_MODEL
-        prompt = render_prompt(messages, tools, tool_choice)
-        text, reasoning = self._run_prompt(prompt, model=model, timeout_seconds=effective_timeout(timeout),
-                                           effort=requested_effort(kwargs))
+        scope = kwargs.get("hermes_cache_scope_id") or kwargs.get("hermes_session_id")
+        if scope:
+            text, reasoning = self._run_pooled(
+                model=model, messages=messages, tools=tools, tool_choice=tool_choice,
+                timeout_seconds=effective_timeout(timeout),
+                effort=requested_effort(kwargs), scope=str(scope))
+        else:
+            # Aux/stateless: no session identity from Hermes, never pooled.
+            prompt = render_prompt(messages, tools, tool_choice)
+            text, reasoning = self._run_prompt(prompt, model=model, timeout_seconds=effective_timeout(timeout),
+                                               effort=requested_effort(kwargs))
         calls, content = parse_tool_calls(text, tools, tool_choice)
         message = Record(role="assistant", content=content, tool_calls=calls,
                          reasoning=reasoning or None, reasoning_content=reasoning or None, reasoning_details=None)
