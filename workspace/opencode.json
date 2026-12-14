@@ -4,11 +4,28 @@
   "default_agent": "build",
   "snapshots": false,
   "policies": [
-    { "action": "tool.use", "resource": "*", "effect": "deny" }
+    {
+      "action": "tool.use",
+      "resource": "*",
+      "effect": "deny"
+    }
   ],
   "agents": {
-    "title": { "model": "opencode/deepseek-v4.1-flash-free" },
-    "summary": { "model": "opencode/deepseek-v4.1-flash-free" },
-    "compaction": { "model": "opencode/deepseek-v4.1-flash-free" }
-  }
+    "title": {
+      "model": "opencode/deepseek-v4.1-flash-free"
+    },
+    "summary": {
+      "model": "opencode/deepseek-v4.1-flash-free"
+    },
+    "compaction": {
+      "model": "opencode/deepseek-v4.1-flash-free"
+    }
+  },
+  "permissions": [
+    {
+      "action": "*",
+      "resource": "*",
+      "effect": "deny"
+    }
+  ]
 }

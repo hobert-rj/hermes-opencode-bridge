@@ -192,6 +192,9 @@ class ProtocolTests(unittest.TestCase):
     def test_workspace_native_tools_are_denied(self):
         config = json.loads((ROOT / "workspace/opencode.json").read_text())
         self.assertIn({"action": "tool.use", "resource": "*", "effect": "deny"}, config["policies"])
+        # permissions narrow the model-facing tool snapshot (tools not advertised),
+        # policies deny at permission-request time; both layers required.
+        self.assertIn({"action": "*", "resource": "*", "effect": "deny"}, config["permissions"])
         self.assertEqual(config["default_agent"], "build")
         self.assertNotIn("build", config.get("agents", {}))
 
