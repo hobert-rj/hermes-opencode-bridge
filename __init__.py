@@ -1,0 +1,237 @@
+"""OpenCode Bridge (ACP), using only Hermes's documented provider interface."""
+import os
+import shutil
+import time
+
+from providers import register_provider
+from providers.base import OMIT_TEMPERATURE, ProviderProfile
+
+from .catalog_cache import model_context_windows
+from .constants import BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WINDOW, DEFAULT_MODEL, DISPLAY_NAME, FALLBACK_MODELS, MODEL_REASONING_EFFORTS, PROVIDER, VERSION, is_free_model_id, normalize_model_id as _normalize, opencode_command
+
+
+# Live catalog cache, filled by fetch_models/discover_models reading the
+# OpenCode CLI at runtime. setup_reasoning_efforts must be cache-only
+# (Hermes calls it on picker/request paths), so it reads this cache and
+# falls back to the constants snapshot before the first live probe.
+_LIVE = {"models": None, "efforts": {}, "labels": {}, "contexts": {}, "at": 0.0}
+_LIVE_TTL = 600.0
+
+
+def _reasoning_efforts(model):
+    """Levels Desktop / `hermes model` offer for a model: the live
+    variants read from OpenCode when known, else the fallback snapshot.
+    () means no effort control, so no picker."""
+    encoded = _normalize(model)
+    if encoded in _LIVE["efforts"]:
+        return _LIVE["efforts"][encoded]
+    return MODEL_REASONING_EFFORTS.get(encoded, ())
+
+
+class OpenCodeBridgeProfile(ProviderProfile):
+    def create_client(self, **client_kwargs):
+        from .acp_client import OpenCodeBridgeClient
+
+        if not client_kwargs.get("command") and not client_kwargs.get("acp_command"):
+            client_kwargs["command"] = opencode_command()
+        if not client_kwargs.get("args") and not client_kwargs.get("acp_args"):
+            client_kwargs["args"] = ["acp"]
+        return OpenCodeBridgeClient(**client_kwargs)
+
+    def _refresh_live(self, timeout=30.0):
+        """Read models + effort variants from the OpenCode CLI now."""
+        client = self.create_client()
+        try:
+            models, efforts, labels = client.list_models_with_efforts(timeout_seconds=timeout)
+        finally:
+            client.close()
+        if models:
+            from .constants import decode_model_id
+            windows = model_context_windows(opencode_command(), str(WORKSPACE))
+            contexts = {m: windows[decode_model_id(m)] for m in models
+                        if decode_model_id(m) in windows}
+            _LIVE.update(models=models, efforts=efforts, labels=labels,
+                         contexts=contexts, at=time.monotonic())
+            # Keep Hermes' capability catalog truthful: context window
+            # from OpenCode's server API / catalog cache (free/paid
+            # variants differ), conservative fallback only when unknown;
+            # reasoning only where effort variants exist; text-only.
+            for model in models:
+                self.model_capabilities[model] = {
+                    "context_window": contexts.get(model, FALLBACK_CONTEXT_WINDOW),
+                    "supports_tools": True,
+                    "supports_vision": False,
+                    "supports_reasoning": bool(efforts.get(model)),
+                }
+        return models
+
+    def fetch_models(self, *, api_key=None, base_url=None, timeout=15.0):
+        try:
+            return self._refresh_live(timeout=max(timeout, 30.0)) or None
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            return None
+
+    def discover_models(self, **kwargs):
+        """Picker rows from the live OpenCode catalog (cached 10 minutes),
+        falling back to the snapshot so Desktop can still offer and save
+        this provider as an agent default when the CLI is unreachable from
+        the backend. Inference re-checks live availability before prompts."""
+        models = _LIVE["models"]
+        if not models or time.monotonic() - _LIVE["at"] > _LIVE_TTL:
+            try:
+                models = self._refresh_live()
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                models = None
+        rows = []
+        for model in (models or FALLBACK_MODELS):
+            efforts = _reasoning_efforts(model)
+            note = ("free via OpenCode CLI" if is_free_model_id(model)
+                    else "via OpenCode CLI; billed to your OpenCode/provider account")
+            if efforts:
+                note += "; thinking: " + "/".join(efforts)
+            rows.append({"id": model,
+                         "label": _LIVE["labels"].get(model) or model,
+                         "note": note})
+        return rows
+
+    def setup_status(self, **kwargs):
+        """Login gate for `hermes model` / Desktop: the CLI binary resolving
+        is the evidence (OpenCode owns its login; run `opencode auth login`
+        for paid models). Never spawns the CLI, so it cannot hang a picker."""
+        command = opencode_command()
+        available = bool(shutil.which(command)) or (
+            os.path.isabs(command) and os.access(command, os.X_OK))
+        return {
+            "available": available,
+            "logged_in": available,
+            "plan": "your OpenCode CLI account" if available else "",
+            "detail": ("OpenCode CLI found; its models run inside it."
+                       if available else
+                       "OpenCode CLI not found. Install it, or set "
+                       "HERMES_OPENCODE_ACP_COMMAND to its full path."),
+            "login_command": [command, "auth", "login"],
+        }
+
+    def missing_command_hint(self):
+        return ("Install the OpenCode CLI, or set HERMES_OPENCODE_ACP_COMMAND "
+                "to its full path in the Hermes backend environment and "
+                "restart the backend (Desktop backends start with a bare PATH, "
+                "so a terminal-only PATH entry is not enough).")
+
+    def supported_reasoning_efforts(self, model):
+        return _reasoning_efforts(model)
+
+    def build_api_kwargs_extras(self, *, reasoning_config=None, **context):
+        """Forward Hermes' thinking level to the ACP client as a top-level
+        `reasoning_effort`; the client maps it onto OpenCode's `effort`
+        config option. Unset stays unset (OpenCode's default applies)."""
+        if isinstance(reasoning_config, dict):
+            if reasoning_config.get("enabled") is False:
+                return {}, {"reasoning_effort": "none"}
+            effort = str(reasoning_config.get("effort") or "").strip().lower()
+            if effort:
+                return {}, {"reasoning_effort": effort}
+        return {}, {}
+
+    def resolve_aux_model(self, *, vision=False):
+        """Live cheap model for auxiliary tasks; text-only, so no vision."""
+        if vision:
+            return ""
+        models = _LIVE["models"] or FALLBACK_MODELS
+        if DEFAULT_MODEL in models:
+            return DEFAULT_MODEL
+        # Never silently put auxiliary tasks on a paid model.
+        return next((m for m in models if is_free_model_id(m)), "")
+
+    def normalize_model_id(self, model, *, api_key=""):
+        """Hermes-facing encoded id ('opencode__deepseek-v4.1-flash-free');
+        canonical slash form and old bare free names are also accepted."""
+        return _normalize(model)
+
+    def probe_models(self, *, base_url, api_key=None, timeout=5.0):
+        if not (base_url or "").startswith("acp://"):
+            return None
+        try:
+            models = self._refresh_live(timeout=max(timeout, 30.0))
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            return None, base_url, base_url
+        return models or None, base_url, base_url
+
+    def invalidate_catalog_cache(self):
+        _LIVE.update(models=None, efforts={}, labels={}, contexts={}, at=0.0)
+
+    def external_auth_evidence(self):
+        status = self.setup_status()
+        return (bool(status["available"]),
+                "OpenCode CLI found" if status["available"] else None)
+
+    def missing_credentials_hint(self):
+        return ("No API key is used by Hermes: install the OpenCode CLI, "
+                "run `opencode auth login` if you use paid models (or set "
+                "HERMES_OPENCODE_ACP_COMMAND to its full path), and restart "
+                "the Hermes backend.")
+
+    def get_model_context_length(self, model):
+        encoded = _normalize(model)
+        if not encoded:
+            return None
+        return _LIVE["contexts"].get(encoded, FALLBACK_CONTEXT_WINDOW)
+
+
+profile = OpenCodeBridgeProfile(
+    name=PROVIDER,
+    display_name=DISPLAY_NAME,
+    description=f"Real OpenCode CLI bridge, Hermes-owned tools, all CLI models free+paid (bridge {VERSION})",
+    auth_type="external_process",
+    api_mode="chat_completions",
+    base_url=BASE_URL,
+    process_command=opencode_command(),
+    process_args=("acp",),
+    process_command_env_vars=("HERMES_OPENCODE_ACP_COMMAND",),
+    supports_health_check=False,
+    supports_vision=False,
+    supports_vision_tool_messages=False,
+    fixed_temperature=OMIT_TEMPERATURE,
+    signup_url="https://opencode.ai",
+    fallback_models=FALLBACK_MODELS,
+    default_aux_model=DEFAULT_MODEL,
+    model_capabilities={model: {
+        "context_window": FALLBACK_CONTEXT_WINDOW,
+        "supports_tools": True,
+        "supports_vision": False,
+        # True only where OpenCode advertises effort variants; upstream said
+        # False for all, which hid the thinking picker entirely.
+        "supports_reasoning": bool(MODEL_REASONING_EFFORTS.get(model)),
+    } for model in FALLBACK_MODELS},
+)
+# Fields newer Hermes added after this plugin's first release. Assigned
+# after construction so the same plugin still imports on Hermes versions
+# whose ProviderProfile does not declare them yet.
+profile.setup_reasoning_efforts = _reasoning_efforts
+profile.static_models = FALLBACK_MODELS
+profile.strict_client = True
+profile.login_args = ("auth", "login")
+# Output is buffered, not token-streamed; say so instead of inheriting a
+# streaming default. Structured-output response formats are not honoured
+# by the text transport, so auxiliary calls should omit them up front.
+profile.supports_streaming = False
+profile.unsupported_response_formats = ("json_schema", "json_object")
+profile.picker_catalog = lambda force_refresh=False: profile.fetch_models()
+profile.account_status = lambda: {
+    "logged_in": profile.setup_status()["available"],
+    "source": "OpenCode CLI",
+    "source_label": profile.setup_status()["detail"],
+}
+def _classify_api_error(error, *, status_code=None, error_code=None,
+                        message="", body=None, model=None):
+    """OpenCode free-tier limit is a rate limit, not an auth failure."""
+    text = f"{error_code or ''} {message or ''} {error}".lower()
+    if status_code == 429 or "free-limit" in text or "free usage limit" in text:
+        return {"category": "rate_limit", "retryable": True,
+                "message": "OpenCode free usage limit reached; wait or switch models."}
+    return None
+profile.classify_api_error = _classify_api_error
+register_provider(profile)
+
+# Back-compat alias (pre-rename name).
+OpenCodeFreeProfile = OpenCodeBridgeProfile
