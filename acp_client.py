@@ -2755,6 +2755,21 @@ class OpenCodeBridgeClient:
             prompt += f"\n\nOutput limit: keep your entire response within about {limit} tokens."
         sid = sid or conn.sid
         companion = getattr(conn, "companion", None)
+        # Seed/prompt diagnostic, content-free: exact prompt size,
+        # tool count/names, mode, model, effort, session hash.  This
+        # is the comparison trail against synthetic bisect variants
+        # when OpenCode refuses a real Hermes seed (free-limit).
+        _names = []
+        for _tool in tools or []:
+            _fn = _tool.get("function") if isinstance(_tool, dict) else None
+            _names.append(str((_fn or {}).get("name") or "?"))
+        _diag("prompt", None, None, None, sid,
+              mode="companion" if companion is not None else "acp",
+              prompt_len=len(prompt), tools=len(_names),
+              tool_names=",".join(_names), model=model or "unknown",
+              effort=effort or "default",
+              tools_chars=len(json.dumps(tools or [],
+                                         ensure_ascii=False)))
         if companion is not None:
             companion.set_tools(tools, tool_choice, active_sid=sid)
             companion.begin_prompt(sid)
