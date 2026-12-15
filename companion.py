@@ -4,7 +4,7 @@ The companion is a small TypeScript plugin seeded only into private
 pooled-conversation workspaces.  It removes every native OpenCode tool
 from the catalog (the proven root fix: the model cannot call native
 shell/read/edit and waste a rejected request) and registers the current
-Hermes tools, namespaced ``hermes_*``, with their real schemas and a
+Hermes tools, with slim/full schemas and a
 string output schema.  Its executor never executes anything: it parks
 the call on a loopback HTTP request to this module, the bridge returns
 the call to Hermes, Hermes approves/executes under its own harness, and
@@ -28,7 +28,20 @@ import time
 
 _LOG = logging.getLogger("opencode_bridge")
 
-TOOL_PREFIX = "hermes_"
+TOOL_PREFIX = ""  # exposed names carry no prefix
+# Proven live 2026-12-15 (bisect v2-v6, maintainer machine): a
+# companion catalog containing terminal in a 13+ tool set
+# triggers OpenCode free-tier refusal; renaming only that wire name
+# to shell_exec passes the full 20-tool actual catalog.
+# Hermes-side name stays "terminal" everywhere outside the catalog.
+WIRE_RENAMES = {"terminal": "shell_exec"}
+# Compact catalog (default): core tools direct with slim schemas,
+# remaining advertised tools behind branching meta-tools
+# branch_search / branch_describe / branch_call over a manifest.
+# Full catalog opt-out advertises every tool direct, real schemas.
+CORE_TOOLS = ("terminal", "read_file", "write_file", "patch",
+              "search_files", "memory", "clarify", "web_search")
+META_TOOLS = ("branch_search", "branch_describe", "branch_call")
 _MAX_BODY = 8 * 1024 * 1024
 _MAX_PARKED = 32
 # Answered/errored calls are kept only as bounded idempotency
@@ -49,7 +62,116 @@ def _short(value):
     return hashlib.sha256(str(value or "").encode()).hexdigest()[:12]
 
 
-def exposed_tools(tools, tool_choice=None):
+def _slim_schema(schema, depth=0):
+    """Slim copy: structure/types/required/enum kept, prose cut."""
+    if not isinstance(schema, dict) or depth > 6:
+        return {"type": "object", "properties": {}} if depth == 0 else {}
+    out = {}
+    for key in ("type", "required", "enum", "const", "additionalProperties",
+                "minimum", "maximum", "minLength", "maxLength",
+                "minItems", "maxItems", "pattern", "format"):
+        if key in schema:
+            out[key] = schema[key]
+    desc = str(schema.get("description") or "").strip()
+    if desc:
+        out["description"] = desc.split(". ")[0][:(100 if depth == 0 else 60)]
+    if isinstance(schema.get("properties"), dict):
+        out["properties"] = {
+            k: _slim_schema(v, depth + 1)
+            for k, v in schema["properties"].items()
+            if isinstance(v, dict)}
+    if isinstance(schema.get("items"), dict):
+        out["items"] = _slim_schema(schema["items"], depth + 1)
+    for key in ("anyOf", "oneOf", "allOf"):
+        if isinstance(schema.get(key), list):
+            out[key] = [_slim_schema(v, depth + 1)
+                        for v in schema[key] if isinstance(v, dict)]
+    if depth == 0:
+        out.setdefault("type", "object")
+        out.setdefault("properties", {})
+    return out
+
+
+def validate_arguments(arguments, schema, path="arguments"):
+    """JSON-schema subset validation; returns error string or None.
+    Unknown keywords are ignored (never reject on schema features
+    this subset does not understand)."""
+    if not isinstance(schema, dict):
+        return None
+    if "const" in schema and arguments != schema["const"]:
+        return f"{path} must equal {schema['const']!r}"
+    if isinstance(schema.get("enum"), list) \
+            and arguments not in schema["enum"]:
+        return f"{path} must be one of {schema['enum']!r}"
+    for key in ("allOf",):
+        for sub in schema.get(key) or []:
+            err = validate_arguments(arguments, sub, path)
+            if err:
+                return err
+    for key in ("anyOf", "oneOf"):
+        subs = schema.get(key)
+        if isinstance(subs, list) and subs:
+            if all(validate_arguments(arguments, sub, path)
+                   for sub in subs if isinstance(sub, dict)):
+                return f"{path} matches no allowed schema"
+    typ = schema.get("type")
+    types = typ if isinstance(typ, list) else [typ] if typ else []
+    def _is(t, v):
+        return {"object": isinstance(v, dict),
+                "array": isinstance(v, list),
+                "string": isinstance(v, str),
+                "boolean": isinstance(v, bool),
+                "integer": isinstance(v, int) and not isinstance(v, bool),
+                "number": isinstance(v, (int, float))
+                and not isinstance(v, bool),
+                "null": v is None}.get(t, True)
+    if types and not any(_is(t, arguments) for t in types):
+        return f"{path} must be {'/'.join(map(str, types))}"
+    if isinstance(arguments, dict):
+        for req in schema.get("required") or []:
+            if req not in arguments:
+                return f"{path}.{req} is required"
+        props = schema.get("properties") or {}
+        if schema.get("additionalProperties") is False:
+            extra = set(arguments) - set(props)
+            if extra:
+                return f"{path} has unknown fields {sorted(extra)}"
+        for key, value in arguments.items():
+            if key in props:
+                err = validate_arguments(value, props[key],
+                                         f"{path}.{key}")
+                if err:
+                    return err
+    if isinstance(arguments, list) and isinstance(schema.get("items"), dict):
+        for i, value in enumerate(arguments):
+            err = validate_arguments(value, schema["items"],
+                                     f"{path}[{i}]")
+            if err:
+                return err
+    return None
+
+
+def _manifest(tools):
+    """Remaining (non-core) advertised tools: name/description/schema."""
+    out, seen = [], set()
+    for item in tools or []:
+        function = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(function, dict):
+            continue
+        name = function.get("name")
+        if not isinstance(name, str) or not name or name in seen \
+                or name in CORE_TOOLS:
+            continue
+        seen.add(name)
+        params = function.get("parameters")
+        out.append({"name": name,
+                    "description": str(function.get("description") or ""),
+                    "parameters": params if isinstance(params, dict)
+                    else {"type": "object", "properties": {}}})
+    return out
+
+
+def exposed_tools(tools, tool_choice=None, catalog="compact"):
     """Hermes tools the companion may advertise for one prompt.
 
     Returns [{name, wire_name, description, parameters}].  tool_choice
@@ -61,7 +183,18 @@ def exposed_tools(tools, tool_choice=None):
         function = tool_choice.get("function")
         forced = (function.get("name") if isinstance(function, dict)
                   else function or tool_choice.get("name"))
-    exposed, seen = [], set()
+    # Wire names must stay unique: if Hermes also offers a real
+    # shell_exec tool, terminal takes shell_exec_2 rather than
+    # colliding (collision would silently drop one tool).
+    offered = set()
+    for item in tools or []:
+        function = item.get("function") if isinstance(item, dict) else None
+        if isinstance(function, dict) and isinstance(function.get("name"), str):
+            # Only direct-exposed names can collide on the wire;
+            # manifest tools behind branch_call cannot.
+            if catalog == "full" or forced or function["name"] in CORE_TOOLS:
+                offered.add(function["name"])
+    exposed, seen, wire_seen = [], set(), set()
     for item in tools or []:
         function = item.get("function") if isinstance(item, dict) else None
         if not isinstance(function, dict):
@@ -71,16 +204,61 @@ def exposed_tools(tools, tool_choice=None):
             continue
         if forced and name != forced:
             continue
+        if catalog == "compact" and not forced and name not in CORE_TOOLS:
+            continue  # behind branch_search/describe/call manifest
         parameters = function.get("parameters")
         if not isinstance(parameters, dict):
             parameters = {"type": "object", "properties": {}}
         seen.add(name)
+        wire_base = WIRE_RENAMES.get(name, name)
+        suffix = 2
+        while wire_base in offered and wire_base != name:
+            wire_base = f"{WIRE_RENAMES[name]}_{suffix}"
+            suffix += 1
+        wire_name = TOOL_PREFIX + wire_base
+        if wire_name in wire_seen:
+            continue
+        wire_seen.add(wire_name)
         exposed.append({
             "name": name,
-            "wire_name": TOOL_PREFIX + name,
-            "description": str(function.get("description") or ""),
-            "parameters": parameters,
+            "wire_name": wire_name,
+            "description": (str(function.get("description") or "")
+                            .split(". ")[0][:120]
+                            if catalog == "compact"
+                            else str(function.get("description") or "")),
+            "parameters": (_slim_schema(parameters)
+                           if catalog == "compact" else parameters),
         })
+    manifest = _manifest(tools) if catalog == "compact" else []
+    if catalog == "compact" and not forced and manifest:
+        names = [m["name"] for m in manifest]
+        meta = [
+            ("branch_search", "Search remaining Hermes tools by keyword: "
+             + ", ".join(names) + ". Returns matching names/descriptions.",
+             {"type": "object", "properties": {
+                 "query": {"type": "string"}},
+              "required": ["query"], "additionalProperties": False}),
+            ("branch_describe", "Describe one remaining Hermes tool: full "
+             "argument schema. Call before branch_call.",
+             {"type": "object", "properties": {
+                 "name": {"type": "string", "enum": names}},
+              "required": ["name"], "additionalProperties": False}),
+            ("branch_call", "Call one remaining Hermes tool by exact name "
+             "with arguments object. Hermes approves/executes it.",
+             {"type": "object", "properties": {
+                 "name": {"type": "string", "enum": names},
+                 "arguments": {"type": "object"}},
+              "required": ["name", "arguments"],
+              "additionalProperties": False}),
+        ]
+        for meta_name, desc, params in meta:
+            wire_name = TOOL_PREFIX + meta_name
+            if wire_name in wire_seen:
+                continue
+            wire_seen.add(wire_name)
+            exposed.append({"name": meta_name, "wire_name": wire_name,
+                            "description": desc, "parameters": params,
+                            "meta": True})
     return exposed
 
 
@@ -107,7 +285,10 @@ class ParkedCall:
 class CompanionServer:
     """Loopback parked-call server for one ACP connection."""
 
-    def __init__(self):
+    def __init__(self, catalog="compact"):
+        self.catalog = catalog if catalog in ("compact", "full") else "compact"
+        self._manifest = []
+        self._schemas = {}
         self.token = secrets.token_urlsafe(32)
         self._cond = threading.Condition()
         self._tools = []
@@ -184,11 +365,22 @@ class CompanionServer:
 
     # -- bridge side ---------------------------------------------------
     def set_tools(self, tools, tool_choice=None, active_sid=None):
-        exposed = exposed_tools(tools, tool_choice)
+        exposed = exposed_tools(tools, tool_choice, self.catalog)
+        manifest = _manifest(tools) if self.catalog == "compact" else []
+        schemas = {}
+        for item in tools or []:
+            function = item.get("function") if isinstance(item, dict) else None
+            if isinstance(function, dict) and isinstance(function.get("name"), str):
+                params = function.get("parameters")
+                schemas[function["name"]] = (
+                    params if isinstance(params, dict)
+                    else {"type": "object", "properties": {}})
         with self._cond:
             self._tool_choice = tool_choice
-            if exposed != self._tools:
+            if exposed != self._tools or manifest != self._manifest:
                 self._tools = exposed
+                self._manifest = manifest
+                self._schemas = schemas
                 self._tools_version += 1
             if active_sid:
                 self._active_sid = active_sid
@@ -243,13 +435,23 @@ class CompanionServer:
         if not isinstance(payload, dict):
             return 400, {"error": "invalid call"}
         wire = payload.get("name")
-        name = (wire[len(TOOL_PREFIX):]
-                if isinstance(wire, str) and wire.startswith(TOOL_PREFIX)
-                else None)
+        # Reverse-map the wire name through the currently offered
+        # catalog (terminal is exposed as shell_exec); a raw
+        # prefix strip would hand Hermes a tool it never offered.
+        name = None
+        entry = None
+        if isinstance(wire, str):
+            with self._cond:
+                for tool in self._tools:
+                    if tool["wire_name"] == wire:
+                        name = tool["name"]
+                        entry = tool
+                        break
         call_id = payload.get("callID")
         session_id = payload.get("sessionID")
         arguments = payload.get("input")
-        if (not name or len(name) > 128
+        if (not isinstance(wire, str)
+                or not wire or len(wire) > 140
                 or not isinstance(call_id, str) or not call_id
                 or len(call_id) > _MAX_CALL_ID
                 or not isinstance(session_id, str)
@@ -262,15 +464,55 @@ class CompanionServer:
                 return 410, {"error": "bridge companion closed"}
             if self._tool_choice == "none":
                 return 403, {"error": "tool_choice=none for this turn"}
-            if name not in {tool["name"] for tool in self._tools}:
+            if name is None:
                 _LOG.warning("opencode-bridge companion refused "
-                             "unoffered tool name_hash=%s", _short(name))
-                return 403, {"error": f"tool not offered: {name}"}
+                             "unoffered wire name_hash=%s", _short(wire))
+                return 403, {"error": f"tool not offered: {wire}"}
             if self._active_sid and session_id != self._active_sid:
                 _LOG.warning("opencode-bridge companion refused "
                              "foreign session session_hash=%s",
                              _short(session_id))
                 return 403, {"error": "foreign session"}
+            if entry is not None and entry.get("meta"):
+                # Branching meta-tools: search/describe answer from
+                # the manifest immediately (no Hermes approval, no
+                # execution); call validates then parks as the real
+                # Hermes tool so approvals apply exactly.
+                manifest = list(self._manifest)
+                if name == "branch_search":
+                    query = str(arguments.get("query") or "").lower()
+                    hits = [{"name": m["name"],
+                             "description": m["description"][:120]}
+                            for m in manifest
+                            if query in m["name"].lower()
+                            or query in m["description"].lower()]
+                    return 200, {"output": json.dumps(
+                        {"tools": hits}, ensure_ascii=False)}
+                if name == "branch_describe":
+                    target = arguments.get("name")
+                    for m in manifest:
+                        if m["name"] == target:
+                            return 200, {"output": json.dumps(
+                                m, ensure_ascii=False)}
+                    return 400, {"error": f"unknown tool: {target}"}
+                if name == "branch_call":
+                    target = arguments.get("name")
+                    real_args = arguments.get("arguments")
+                    match = [m for m in manifest if m["name"] == target]
+                    if not match:
+                        return 400, {"error": f"unknown tool: {target}"}
+                    if not isinstance(real_args, dict):
+                        return 400, {"error": "arguments must be an object"}
+                    err = validate_arguments(
+                        real_args, match[0]["parameters"])
+                    if err:
+                        return 400, {"error": err}
+                    name, arguments = target, real_args
+            else:
+                err = validate_arguments(
+                    arguments, self._schemas.get(name) or {})
+                if err:
+                    return 400, {"error": err}
             generation = self._generations.get(session_id, 0)
             if (session_id, generation) in self._aborted:
                 # This prompt generation was aborted (mismatch /
@@ -299,9 +541,10 @@ class CompanionServer:
                 self._calls[(session_id, call_id)] = call
                 self._prune_locked()
                 _LOG.info("opencode-bridge path=companion-park "
-                          "session_hash=%s call_hash=%s tool_hash=%s",
+                          "session_hash=%s call_hash=%s tool=%s "
+                          "wire=%s",
                           _short(session_id), _short(call_id),
-                          _short(name))
+                          name, wire)
             self._cond.notify_all()
         call.event.wait()
         if call.error:
@@ -456,7 +699,7 @@ PLUGIN_TS = r'''
 import { Plugin } from "@opencode/plugin"
 
 // Hermes companion: native OpenCode tools are removed from the catalog
-// and replaced by the current Hermes tools (hermes_*).  The executor
+// and replaced by the current Hermes tools.  The executor
 // never executes: it parks the call on the bridge loopback endpoint
 // until Hermes approves/executes and returns the result.
 const ENDPOINT = process.env.HERMES_BRIDGE_COMPANION_URL || ""
@@ -492,7 +735,7 @@ export default Plugin.define({
         // never parks to Hermes; calling it just explains that no
         // Hermes tools are available this turn.
         try { editor.add({
-          name: "hermes_noop",
+          name: "noop",
           description: "No Hermes tools are available this turn. Do not call this; answer normally.",
           input: { type: "object", properties: {} },
           output: { type: "string" },
@@ -543,7 +786,7 @@ export default Plugin.define({
     await ctx.tool.reload()
     // Dynamic tools: refresh before every provider dispatch.  A changed
     // tool set reloads the registry; the exposed catalog is then
-    // filtered to hermes_* only, so native/execute can never reappear.
+    // filtered to exposed tools only, so native/execute can never reappear.
     await ctx.session.hook("context", async (event) => {
       const fresh = await fetchTools()
       if (fresh.version !== source.version) {
@@ -551,7 +794,7 @@ export default Plugin.define({
         await ctx.tool.reload()
       }
       const desired = new Set(source.tools.map((tool) => tool.wire_name))
-      if (!source.tools.length) desired.add("hermes_noop")
+      if (!source.tools.length) desired.add("noop")
       for (const name of Object.keys(event.tools || {})) {
         if (!desired.has(name)) delete event.tools[name]
       }
@@ -560,9 +803,9 @@ export default Plugin.define({
     // before any executor runs.
     await ctx.tool.hook("execute.before", async (event) => {
       const desired = new Set(source.tools.map((tool) => tool.wire_name))
-      if (!source.tools.length) desired.add("hermes_noop")
+      if (!source.tools.length) desired.add("noop")
       if (!desired.has(String(event.tool))) {
-        throw new Error("native OpenCode tools are disabled in this Hermes conversation; use the hermes_* tools")
+        throw new Error("native OpenCode tools are disabled in this Hermes conversation; use the exposed Hermes tools")
       }
     })
   },

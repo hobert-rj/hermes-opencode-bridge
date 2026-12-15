@@ -33,6 +33,7 @@ class CompanionTests(unittest.TestCase):
         os.environ["FAKE_ACP_LOG"] = self.log
         os.environ["XDG_DATA_HOME"] = str(Path(self.tmp.name) / "data")
         os.environ["HERMES_HOME"] = str(Path(self.tmp.name) / "profile")
+        os.environ["HERMES_OPENCODE_BRIDGE_CATALOG"] = "full"
         acp._POOL.clear()
 
     def tearDown(self):
@@ -166,8 +167,12 @@ class CompanionTests(unittest.TestCase):
         self.assertIn("codemode: false", text)
         config = json.loads((workspace / "opencode.json").read_text())
         self.assertNotIn("plugins", config)  # auto-discovery loads it
-        self.assertEqual(config["policies"][-1]["resource"], "hermes_*:*")
-        self.assertEqual(config["policies"][-1]["effect"], "allow")
+        resources = [p["resource"] for p in config["policies"]]
+        self.assertEqual(resources[0], "*")
+        self.assertIn("check_connection:*", resources)
+        self.assertIn("noop:*", resources)
+        self.assertTrue(all(p["effect"] == "allow"
+                            for p in config["policies"][1:]))
         self.assertNotIn("permissions", config)
 
     def test_flag_off_envelope_path(self):
@@ -238,7 +243,7 @@ class CompanionTests(unittest.TestCase):
 
 class CompanionServerTests(unittest.TestCase):
     def setUp(self):
-        self.server = companion.CompanionServer()
+        self.server = companion.CompanionServer("full")
         self.server.set_tools(TOOLS, None, active_sid="ses-1")
 
     def tearDown(self):
@@ -258,11 +263,11 @@ class CompanionServerTests(unittest.TestCase):
 
     def test_unauthorized_and_unoffered_and_foreign_refused(self):
         base = {"sessionID": "ses-1", "callID": "c1",
-                "name": "hermes_check_connection", "input": {}}
+                "name": "check_connection", "input": {}}
         self.assertEqual(self.post(base, token="wrong")[0], 401)
-        self.assertEqual(self.post({**base, "name": "hermes_shell"})[0], 403)
+        self.assertEqual(self.post({**base, "name": "shell"})[0], 403)
         self.assertEqual(self.post({**base, "sessionID": "other"})[0], 403)
-        self.assertEqual(self.post({**base, "name": "shell"})[0], 400)
+        self.assertEqual(self.post({**base, "name": "shell"})[0], 403)
 
     def test_deliver_once_duplicate_unknown(self):
         import threading
@@ -270,7 +275,7 @@ class CompanionServerTests(unittest.TestCase):
         thread = threading.Thread(
             target=lambda: result.update(status=self.post(
                 {"sessionID": "ses-1", "callID": "c1",
-                 "name": "hermes_check_connection",
+                 "name": "check_connection",
                  "input": {"status": "ok"}})[0]))
         thread.start()
         batch = self.server.wait_batch(
@@ -285,12 +290,12 @@ class CompanionServerTests(unittest.TestCase):
         self.assertEqual(result["status"], 200)
 
     def test_exposed_tools_tool_choice(self):
-        self.assertEqual(len(companion.exposed_tools(TOOLS, "none")), 1)  # catalog kept, server refuses calls
+        self.assertEqual(len(companion.exposed_tools(TOOLS, "none", "full")), 1)  # catalog kept, server refuses calls
         forced = companion.exposed_tools(
             TOOLS, {"type": "function",
                     "function": {"name": "check_connection"}})
         self.assertEqual(forced[0]["wire_name"],
-                         "hermes_check_connection")
+                         "check_connection")
         self.assertEqual(companion.exposed_tools(
             TOOLS, {"type": "function",
                     "function": {"name": "missing"}}), [])
@@ -298,3 +303,107 @@ class CompanionServerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+TERMINAL_TOOLS = [{"type": "function", "function": {
+    "name": "terminal", "description": "Run a shell command",
+    "parameters": {"type": "object",
+                   "properties": {"command": {"type": "string"}}}}}]
+
+
+class TerminalRenameTests(CompanionTests):
+    def test_exposed_wire_name_renamed(self):
+        exposed = companion.exposed_tools(TERMINAL_TOOLS)
+        self.assertEqual(exposed[0]["name"], "terminal")
+        self.assertEqual(exposed[0]["wire_name"], "shell_exec")
+
+    def test_forced_tool_choice_terminal(self):
+        exposed = companion.exposed_tools(
+            TERMINAL_TOOLS + TOOLS,
+            {"type": "function", "function": {"name": "terminal"}})
+        self.assertEqual([t["wire_name"] for t in exposed],
+                         ["shell_exec"])
+
+    def test_shell_exec_collision_unique(self):
+        tools = TERMINAL_TOOLS + [{"type": "function", "function": {
+            "name": "shell_exec", "parameters": {"type": "object"}}}]
+        wires = [t["wire_name"] for t in companion.exposed_tools(tools)]
+        self.assertEqual(len(wires), len(set(wires)))
+        self.assertIn("shell_exec", wires)
+
+    def test_parked_shell_exec_maps_back_terminal(self):
+        m1 = [{"role": "user", "content": "run it"}]
+        r1 = self.call(m1, scenario="companion-terminal",
+                       tools=TERMINAL_TOOLS)
+        call = r1.choices[0].message.tool_calls[0]
+        self.assertEqual(call.function.name, "terminal")
+        m2 = m1 + [
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": call.id, "type": "function",
+                             "function": {"name": "terminal",
+                                          "arguments": call.function.arguments}}]},
+            {"role": "tool", "tool_call_id": call.id, "content": "hi"}]
+        r2 = self.call(m2, scenario="companion-terminal",
+                       tools=TERMINAL_TOOLS)
+        self.assertEqual(r2.choices[0].message.content,
+                         "TERMINAL_RESULT:hi")
+
+
+COMPACT_TOOLS = TERMINAL_TOOLS + [
+    {"type": "function", "function": {
+        "name": "read_file", "description": "Read a file. Long prose here.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "Path. More."}},
+            "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "delegate_task", "description": "Delegate research task",
+        "parameters": {"type": "object", "properties": {
+            "goal": {"type": "string"}}, "required": ["goal"],
+            "additionalProperties": False}}}]
+
+
+class CompactCatalogTests(CompanionTests):
+    def test_compact_exposed_core_and_meta(self):
+        exposed = companion.exposed_tools(COMPACT_TOOLS)
+        wires = [t["wire_name"] for t in exposed]
+        self.assertEqual(wires, ["shell_exec", "read_file",
+                                 "branch_search", "branch_describe",
+                                 "branch_call"])
+        self.assertNotIn("Long prose", exposed[1]["description"])
+        self.assertEqual(
+            exposed[-1]["parameters"]["properties"]["name"]["enum"],
+            ["delegate_task"])
+
+    def test_full_exposed_all_direct(self):
+        wires = [t["wire_name"] for t in companion.exposed_tools(
+            COMPACT_TOOLS, catalog="full")]
+        self.assertIn("delegate_task", wires)
+        self.assertNotIn("branch_call", wires)
+
+    def test_compact_call_maps_real_tool(self):
+        os.environ["HERMES_OPENCODE_BRIDGE_CATALOG"] = "compact"
+        m1 = [{"role": "user", "content": "delegate"}]
+        r1 = self.call(m1, scenario="companion-compact",
+                       tools=COMPACT_TOOLS)
+        call = r1.choices[0].message.tool_calls[0]
+        self.assertEqual(call.function.name, "delegate_task")
+        self.assertEqual(json.loads(call.function.arguments),
+                         {"goal": "research"})
+        m2 = m1 + [
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": call.id, "type": "function",
+                             "function": {"name": "delegate_task",
+                                          "arguments": call.function.arguments}}]},
+            {"role": "tool", "tool_call_id": call.id, "content": "done"}]
+        r2 = self.call(m2, scenario="companion-compact",
+                       tools=COMPACT_TOOLS)
+        self.assertEqual(r2.choices[0].message.content,
+                         "COMPACT:REJECTED:done")
+
+    def test_catalog_config_default_and_invalid(self):
+        os.environ.pop("HERMES_OPENCODE_BRIDGE_CATALOG", None)
+        self.assertEqual(self.client().catalog, "compact")
+        with self.assertRaises(ValueError):
+            acp.OpenCodeBridgeClient(
+                command=sys.executable, args=["-c", "pass"],
+                catalog="bogus")

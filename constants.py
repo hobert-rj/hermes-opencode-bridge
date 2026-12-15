@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .launcher import resolve_opencode
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 PROVIDER = "opencode-bridge"
 DISPLAY_NAME = "OpenCode Bridge (ACP)"
 # Hermes' external-process streaming marker: process:// (with
@@ -33,6 +33,13 @@ LEGACY_BASE_URL = "acp://opencode-bridge"
 #            mode: acp
 MODE_ENV_VAR = "HERMES_OPENCODE_BRIDGE_MODE"
 DEFAULT_MODE = "companion"
+# Companion tool catalog: "compact" (default) core direct slim +
+# branching hermes_search/describe/call manifest for the rest;
+# "full" opt-out advertises every tool direct with real schemas.
+# Same config routes as mode (env, profile .env, config.yaml
+# providers.opencode-bridge.catalog).
+CATALOG_ENV_VAR = "HERMES_OPENCODE_BRIDGE_CATALOG"
+DEFAULT_CATALOG = "compact"
 
 
 def _profile_home_candidates(environ):
@@ -69,7 +76,7 @@ def _profile_home_candidates(environ):
     return unique
 
 
-def _mode_from_profile_files(environ):
+def _mode_from_profile_files(environ, env_var=MODE_ENV_VAR, yaml_key="mode"):
     """Mode from profile .env, else config.yaml; None if unset.
     Reads only the mode key -- profile .env files hold secrets and
     nothing else in them is touched or logged."""
@@ -85,7 +92,7 @@ def _mode_from_profile_files(environ):
             if line.startswith("export "):
                 line = line[7:].lstrip()
             key, sep, val = line.partition("=")
-            if sep and key.strip() == MODE_ENV_VAR:
+            if sep and key.strip() == env_var:
                 found = val.strip().strip("'\"")
         if found:
             return found
@@ -110,7 +117,7 @@ def _mode_from_profile_files(environ):
             elif section == "providers" and indent <= 4 and not val.strip():
                 provider = key
             elif (section == "providers" and provider == PROVIDER
-                    and key == "mode" and val.strip()):
+                    and key == yaml_key and val.strip()):
                 return val.strip().strip("'\"")
     return None
 
@@ -251,3 +258,28 @@ def is_free_model_id(model):
 # Conservative bound used ONLY when the OpenCode CLI cache has no limit
 # for a model; never presented as the model's real window.
 FALLBACK_CONTEXT_WINDOW = 131072
+
+
+def resolve_catalog(value=None, environ=None):
+    """Canonical catalog: "compact" (default) or "full".  Same
+    precedence as resolve_mode; invalid values raise ValueError."""
+    import os
+    explicit = value is not None
+    raw = value
+    if raw is None:
+        env = environ if environ is not None else os.environ
+        raw = env.get(CATALOG_ENV_VAR)
+        if not (isinstance(raw, str) and raw.strip()) and environ is None:
+            raw = _mode_from_profile_files(
+                env, CATALOG_ENV_VAR, "catalog") or raw
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if explicit:
+            raise ValueError(
+                f"Invalid {CATALOG_ENV_VAR}={raw!r}: expected "
+                "'compact' or 'full'")
+        return DEFAULT_CATALOG
+    catalog = str(raw).strip().lower()
+    if catalog in ("compact", "full"):
+        return catalog
+    raise ValueError(
+        f"Invalid {CATALOG_ENV_VAR}={raw!r}: expected 'compact' or 'full'")

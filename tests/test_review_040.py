@@ -61,9 +61,9 @@ class ConstantsProfileTests(unittest.TestCase):
     def test_process_base_url_and_version(self):
         self.assertEqual(constants.BASE_URL, "process://opencode-bridge")
         self.assertEqual(constants.LEGACY_BASE_URL, "acp://opencode-bridge")
-        self.assertEqual(constants.VERSION, "0.4.0")
+        self.assertEqual(constants.VERSION, "0.4.1")
         self.assertFalse(hasattr(constants, "COMPANION_MODE"))
-        self.assertIn("version: 0.4.0",
+        self.assertIn("version: 0.4.1",
                       (ROOT / "plugin.yaml").read_text())
 
     def test_resolve_mode_empty_and_boolean_spellings(self):
@@ -110,7 +110,7 @@ class ConstantsProfileTests(unittest.TestCase):
 
 class CompanionServerReviewTests(unittest.TestCase):
     def setUp(self):
-        self.server = companion.CompanionServer()
+        self.server = companion.CompanionServer("full")
         self.server.set_tools(TOOLS, None, active_sid="ses-1")
         self.server.begin_prompt("ses-1")
 
@@ -139,7 +139,7 @@ class CompanionServerReviewTests(unittest.TestCase):
 
     def call_payload(self, call_id="c1", session="ses-1", status="ok"):
         return {"sessionID": session, "callID": call_id,
-                "name": "hermes_check_connection",
+                "name": "check_connection",
                 "input": {"status": status}}
 
     def test_non_ascii_auth_is_401_not_crash(self):
@@ -245,7 +245,7 @@ class CompanionServerReviewTests(unittest.TestCase):
         self.assertEqual([c.session_id for c in batch], ["ses-2"])
 
     def test_empty_catalog_placeholder_in_plugin(self):
-        self.assertIn("hermes_noop", companion.PLUGIN_TS)
+        self.assertIn("noop", companion.PLUGIN_TS)
         self.assertEqual(companion.exposed_tools([], None), [])
 
 
@@ -255,11 +255,13 @@ class ClientReviewTests(unittest.TestCase):
         self.log = str(Path(self.tmp.name) / "fake.log")
         self._saved_env = {k: os.environ.get(k) for k in
                            ("FAKE_ACP_LOG", "XDG_DATA_HOME", "HERMES_HOME",
-                            "HERMES_OPENCODE_BRIDGE_MODE")}
+                            "HERMES_OPENCODE_BRIDGE_MODE",
+                            "HERMES_OPENCODE_BRIDGE_CATALOG")}
         os.environ["FAKE_ACP_LOG"] = self.log
         os.environ["XDG_DATA_HOME"] = str(Path(self.tmp.name) / "data")
         os.environ["HERMES_HOME"] = str(Path(self.tmp.name) / "profile")
         os.environ.pop("HERMES_OPENCODE_BRIDGE_MODE", None)
+        os.environ["HERMES_OPENCODE_BRIDGE_CATALOG"] = "full"
         acp._POOL.clear()
 
     def tearDown(self):
@@ -346,7 +348,7 @@ class ClientReviewTests(unittest.TestCase):
         self.assertEqual(result.choices[0].message.content, "FAKE_ACP_OK")
         prompt = self.prompts()[-1]["text"]
         self.assertIn("TOOL PROTOCOL CHANGED", prompt)
-        self.assertIn("native hermes_* tools", prompt)
+        self.assertIn("native exposed tools", prompt)
         self.assertEqual(self.state()["mode"], "companion")
         self.assertTrue((Path(self.pooled().conn.workspace)
                          / ".opencode/plugin/hermes-bridge.ts").exists())
@@ -549,10 +551,10 @@ class ClientReviewTests(unittest.TestCase):
         self.assertEqual(result.choices[0].message.content, "FAKE_ACP_OK")
         plugin = (Path(self.pooled().conn.workspace)
                   / ".opencode/plugin/hermes-bridge.ts")
-        self.assertIn("hermes_noop", plugin.read_text())
+        self.assertIn("noop", plugin.read_text())
 
     def test_batch_vs_done_race_prompt_result_wins(self):
-        server = companion.CompanionServer()
+        server = companion.CompanionServer("full")
         try:
             server.set_tools(TOOLS, None, active_sid="ses-1")
             server.begin_prompt("ses-1")

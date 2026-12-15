@@ -668,7 +668,7 @@ class AuditRegressionTests(unittest.TestCase):
         # message only, no protocol reminder burying the new message.
         # Companion seed: short native-tool contract once, no
         # envelope protocol / duplicated tool schemas in prompt.
-        self.assertEqual(prompts[0]["text"].count("hermes_* tools"), 1)
+        self.assertEqual(prompts[0]["text"].count("branch_call"), 1)
         self.assertNotIn("REMOTE TOOL PROTOCOL", prompts[0]["text"])
         self.assertNotIn("hermes_tool_call", prompts[0]["text"])
         self.assertEqual(prompts[1]["text"],

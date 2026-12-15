@@ -57,7 +57,7 @@ def companion_call(call_id, name, arguments, session_id):
     request = urllib.request.Request(
         endpoint + "/call",
         data=json.dumps({"sessionID": session_id, "callID": call_id,
-                         "name": "hermes_" + name,
+                         "name": name,
                          "input": arguments}).encode(),
         headers={"Authorization": "Bearer " + token,
                  "Content-Type": "application/json"})
@@ -141,6 +141,29 @@ for line in sys.stdin:
                 "companion-call-1", "check_connection",
                 {"status": "ok"}, request["params"]["sessionId"])
             text = "COMPANION_RESULT:" + output
+        elif SCENARIO == "companion-terminal":
+            output = companion_call(
+                "terminal-call-1", "shell_exec",
+                {"command": "echo hi"}, request["params"]["sessionId"])
+            text = "TERMINAL_RESULT:" + output
+        elif SCENARIO == "companion-compact":
+            sid = request["params"]["sessionId"]
+            found = companion_call("search-1", "branch_search",
+                                   {"query": "delegate"}, sid)
+            described = companion_call("describe-1", "branch_describe",
+                                       {"name": "delegate_task"}, sid)
+            try:
+                companion_call("bad-1", "branch_call",
+                               {"name": "delegate_task",
+                                "arguments": {"goal": 123}}, sid)
+                bad = "NOT_REJECTED"
+            except Exception as exc:
+                bad = "REJECTED"
+            output = companion_call(
+                "compact-call-1", "branch_call",
+                {"name": "delegate_task",
+                 "arguments": {"goal": "research"}}, sid)
+            text = "COMPACT:" + bad + ":" + output
         elif SCENARIO == "companion-parallel":
             outputs = {}
             def run_call(call_id, status):

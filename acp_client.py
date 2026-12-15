@@ -23,8 +23,8 @@ import time
 from types import SimpleNamespace
 import uuid
 
-from .constants import BASE_URL, resolve_mode, DEFAULT_MODEL, EFFORT_PROBE_BUDGET_SECONDS, FALLBACK_MODELS, MAX_EFFORT_PROBES, REASONING_EFFORTS, VERSION, WORKSPACE, decode_model_id, encode_model_id, opencode_command
-from .companion import PLUGIN_TS, CompanionServer
+from .constants import BASE_URL, resolve_catalog, resolve_mode, DEFAULT_MODEL, EFFORT_PROBE_BUDGET_SECONDS, FALLBACK_MODELS, MAX_EFFORT_PROBES, REASONING_EFFORTS, VERSION, WORKSPACE, decode_model_id, encode_model_id, opencode_command
+from .companion import PLUGIN_TS, CompanionServer, exposed_tools
 from .launcher import ProcessTree
 
 BRIDGE_MODE = "build"
@@ -362,7 +362,7 @@ def render_prompt(messages, tools=None, tool_choice=None):
         parts.append("Remote Hermes tools (OpenAI function schemas):\n" + json.dumps(tools, ensure_ascii=False))
     if tool_choice is not None:
         parts.append("Remote tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
-    parts.append("Conversation transcript (one JSON object per message):")
+    parts.append("Transcript:")
     parts.extend(_render_message(m) for m in messages or [])
     return "\n\n".join(parts)
 
@@ -604,12 +604,12 @@ def render_delta(messages, tools=None, tool_choice=None):
 
 
 COMPANION_CONTRACT = (
-    "This conversation belongs to Hermes. The hermes_* tools are the "
-    "real Hermes tools: call them natively when needed; Hermes "
-    "approves and executes them and returns the result. Native "
-    "OpenCode tools are unavailable. Do not claim an action happened "
-    "before a real tool result exists. If no tool is needed, answer "
-    "normally."
+    "Hermes conversation. Exposed tools are real Hermes tools; "
+    "Hermes approves/executes them. Core direct: shell_exec, "
+    "read_file, write_file, patch, search_files, memory, clarify, "
+    "web_search. Others: branch_search, branch_describe for exact "
+    "schema, branch_call(name, arguments). Native OpenCode tools "
+    "unavailable. Never claim an action before its tool result."
 )
 
 
@@ -620,7 +620,7 @@ def render_prompt_companion(messages, tool_choice=None):
     parts = [COMPANION_CONTRACT]
     if tool_choice not in (None, "auto"):
         parts.append("Tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
-    parts.append("Conversation transcript (one JSON object per message):")
+    parts.append("Transcript:")
     parts.extend(_render_message(m) for m in messages or [])
     return "\n\n".join(parts)
 
@@ -636,14 +636,14 @@ def render_delta_companion(messages, tool_choice=None):
 def render_protocol_reteach(companion, tools=None, tool_choice=None):
     """Protocol re-teach prepended to the first delta after a mode
     switch on a resumed session.  The session history was taught the
-    other protocol (native hermes_* calls, or the text envelope);
+    other protocol (native tool calls, or the text envelope);
     without an explicit superseding instruction the model keeps
     using the old one on a connection that no longer supports it."""
     if companion:
         parts = [
             "TOOL PROTOCOL CHANGED: this conversation now uses native "
-            "hermes_* tools. " + COMPANION_CONTRACT + " Do NOT emit "
-            "<hermes_tool_call> envelopes any more; call the hermes_* "
+            "exposed tools. " + COMPANION_CONTRACT + " Do NOT emit "
+            "<hermes_tool_call> envelopes any more; call the exposed "
             "tools natively. This supersedes any earlier envelope "
             "protocol instruction in this conversation."]
         if tool_choice not in (None, "auto"):
@@ -651,7 +651,7 @@ def render_protocol_reteach(companion, tools=None, tool_choice=None):
                          + json.dumps(tool_choice, ensure_ascii=False))
         return "\n\n".join(parts)
     parts = [
-        "TOOL PROTOCOL CHANGED: native hermes_* tools are no longer "
+        "TOOL PROTOCOL CHANGED: native exposed tools are no longer "
         "available in this conversation. " + CONTRACT + " This "
         "supersedes any earlier native-tool instruction in this "
         "conversation."]
@@ -2202,6 +2202,7 @@ class OpenCodeBridgeClient:
             kwargs.pop("companion_mode", None)
         self.mode = resolve_mode(explicit)
         self.companion_mode = self.mode == "companion"
+        self.catalog = resolve_catalog(kwargs.pop("catalog", None))
         self.command = acp_command or command or opencode_command()
         self.args = list(acp_args or args or ["acp"])
         self.workspace = str(WORKSPACE)
@@ -2258,7 +2259,8 @@ class OpenCodeBridgeClient:
             (scope or identity).encode()).hexdigest()[:16]
         return os.path.join(_bridge_data_home(), profile_hash, scope_hash)
 
-    def _make_workspace(self, identity, companion=False):
+    def _make_workspace(self, identity, companion=False, tools=None,
+                        tool_choice=None):
         """Durable workspace for one conversation/call, seeded with the
         bridge opencode.json (native-tool deny, no OpenCode compaction).
 
@@ -2278,9 +2280,10 @@ class OpenCodeBridgeClient:
         # scope concurrency is serialized by the pool/creation locks,
         # and stateless identities carry a uuid, so reuse is safe.
         os.makedirs(path, mode=0o700, exist_ok=True)
-        return self._sync_workspace_mode(path, companion)
+        return self._sync_workspace_mode(path, companion, tools, tool_choice)
 
-    def _sync_workspace_mode(self, path, companion):
+    def _sync_workspace_mode(self, path, companion, tools=None,
+                             tool_choice=None):
         """Write workspace config/plugin for one protocol mode.
 
         Main and candidate subprocesses share this workspace, so
@@ -2298,20 +2301,29 @@ class OpenCodeBridgeClient:
                 config = {}
         if companion:
             # Pooled main/candidate/fork workspace: companion plugin
-            # removes native catalog, registers hermes_* tools.
-            # Policies deny everything except hermes_* (last match
-            # wins); never permissions deny *, which triggered the
+            # removes native catalog, registers exposed Hermes tools.
+            # Policies deny everything except exact exposed names
+            # (last match wins); never permissions deny *, which
             # free-tier refusal by emptying the tool snapshot.
             # No "plugins" config entry: a configured file path is
             # inert in OpenCode; .opencode/plugin/*.ts auto-discovery
             # loads the companion (proven live).  Endpoint/token come
             # from the subprocess environment.
             config.pop("plugins", None)
+            if tools:
+                allowed = [t["wire_name"] for t in exposed_tools(
+                    tools, tool_choice, self.catalog)]
+            else:
+                # Compact exposed set is fixed regardless of manifest.
+                allowed = ["shell_exec", "read_file", "write_file",
+                           "patch", "search_files", "memory",
+                           "clarify", "web_search", "branch_search",
+                           "branch_describe", "branch_call"]
+            allowed.append("noop")
             config["policies"] = [
                 {"action": "tool.use", "resource": "*", "effect": "deny"},
-                {"action": "tool.use", "resource": "hermes_*:*",
-                 "effect": "allow"},
-            ]
+            ] + [{"action": "tool.use", "resource": f"{name}:*",
+                  "effect": "allow"} for name in dict.fromkeys(allowed)]
             plugin_dir = os.path.join(path, ".opencode", "plugin")
             os.makedirs(plugin_dir, mode=0o700, exist_ok=True)
             plugin_path = os.path.join(plugin_dir, "hermes-bridge.ts")
@@ -2364,7 +2376,8 @@ class OpenCodeBridgeClient:
             workspace_path, ".opencode", "plugin", "hermes-bridge.ts"))
         workspace = self._make_workspace(
             os.environ.get("HERMES_HOME", "") + "|" + scope,
-            companion=self.companion_mode)
+            companion=self.companion_mode, tools=tools,
+            tool_choice=tool_choice)
         state = _read_state(workspace)
         if state is not None and not state.get("mode"):
             state = dict(state)
@@ -2418,7 +2431,7 @@ class OpenCodeBridgeClient:
         # _Connection closes the half-open connection, and owned
         # cleanup would rmtree the workspace — destroying the
         # persisted binding a retry needs to resume.
-        companion = CompanionServer() if self.companion_mode else None
+        companion = CompanionServer(self.catalog) if self.companion_mode else None
         if companion is not None:
             companion.set_tools(tools, tool_choice)
         try:
@@ -2590,8 +2603,9 @@ class OpenCodeBridgeClient:
         connection never starts under the other protocol's plugin
         or policy; callers retire live opposite-protocol connections
         first (see _ensure_main_mode/_retire_main_conn)."""
-        self._sync_workspace_mode(workspace, self.companion_mode)
-        companion = CompanionServer() if self.companion_mode else None
+        self._sync_workspace_mode(workspace, self.companion_mode,
+                                  tools, tool_choice)
+        companion = CompanionServer(self.catalog) if self.companion_mode else None
         if companion is not None:
             companion.set_tools(tools, tool_choice)
         try:
@@ -2704,7 +2718,8 @@ class OpenCodeBridgeClient:
             # workspace files were flipped by a candidate.  Restore
             # them before prompting main again.
             self._sync_workspace_mode(conn.workspace,
-                                      self.companion_mode)
+                                      self.companion_mode,
+                                      tools, tool_choice)
             pooled.workspace_mode = self.mode
             return True
         old_sid, workspace = conn.sid, conn.workspace
@@ -2763,6 +2778,12 @@ class OpenCodeBridgeClient:
         for _tool in tools or []:
             _fn = _tool.get("function") if isinstance(_tool, dict) else None
             _names.append(str((_fn or {}).get("name") or "?"))
+        if companion is not None:
+            # Diagnostics state the catalog OpenCode actually sees
+            # (terminal exposed as shell_exec), so a
+            # free-limit log proves which wire names were offered.
+            from .companion import exposed_tools as _exposed
+            _names = [t["wire_name"] for t in _exposed(tools, tool_choice, companion.catalog)]
         _diag("prompt", None, None, None, sid,
               mode="companion" if companion is not None else "acp",
               prompt_len=len(prompt), tools=len(_names),
@@ -2771,6 +2792,7 @@ class OpenCodeBridgeClient:
               tools_chars=len(json.dumps(tools or [],
                                          ensure_ascii=False)))
         if companion is not None:
+            companion.catalog = self.catalog
             companion.set_tools(tools, tool_choice, active_sid=sid)
             companion.begin_prompt(sid)
             parked = _ParkedPrompt(self, conn, prompt, sid,
@@ -3150,7 +3172,8 @@ class OpenCodeBridgeClient:
             if self._conn_mode(pooled.conn) != self.mode:
                 self._retire_main_conn(pooled)
             self._sync_workspace_mode(conn.workspace,
-                                      self.companion_mode)
+                                      self.companion_mode,
+                                      tools, tool_choice)
             pooled.workspace_mode = self.mode
         self._adopt_conn(conn)
         conn.busy = True
@@ -3308,6 +3331,7 @@ class OpenCodeBridgeClient:
         parked.text_parts._sink = sink
         parked.reasoning_parts._sink = sink
         if parked.server is not None:
+            parked.server.catalog = self.catalog
             parked.server.set_tools(tools, tool_choice,
                                     active_sid=parked.sid)
         batch = parked.returned_batches[-1] if parked.returned_batches else []
