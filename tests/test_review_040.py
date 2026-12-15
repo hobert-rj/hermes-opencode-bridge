@@ -61,9 +61,9 @@ class ConstantsProfileTests(unittest.TestCase):
     def test_process_base_url_and_version(self):
         self.assertEqual(constants.BASE_URL, "process://opencode-bridge")
         self.assertEqual(constants.LEGACY_BASE_URL, "acp://opencode-bridge")
-        self.assertEqual(constants.VERSION, "0.4.1")
+        self.assertEqual(constants.VERSION, "0.4.2")
         self.assertFalse(hasattr(constants, "COMPANION_MODE"))
-        self.assertIn("version: 0.4.1",
+        self.assertIn("version: 0.4.2",
                       (ROOT / "plugin.yaml").read_text())
 
     def test_resolve_mode_empty_and_boolean_spellings(self):

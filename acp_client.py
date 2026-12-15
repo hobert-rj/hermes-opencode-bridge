@@ -549,6 +549,8 @@ def _short_hash(value):
 
 _DIAG_MODE = contextvars.ContextVar("opencode_bridge_diag_mode",
                                      default=None)
+_DIAG_CTX = contextvars.ContextVar("opencode_bridge_diag_ctx",
+                                    default=(None, None, None))
 
 
 def _diag(path, scope=None, session_id=None, incoming=None, sid=None, **extra):
@@ -2701,7 +2703,11 @@ class OpenCodeBridgeClient:
         with the binding preserved."""
         conn = pooled.conn
         resumable = getattr(conn, "_resumable", False) or conn.dead
-        if (not resumable and self._conn_mode(conn) == self.mode
+        catalog_changed = bool(
+            self.companion_mode and getattr(conn, "companion", None) is not None
+            and conn.companion.catalog_changed(tools, tool_choice, self.catalog))
+        if (not resumable and not catalog_changed
+                and self._conn_mode(conn) == self.mode
                 and pooled.workspace_mode in (None, self.mode)):
             pooled.workspace_mode = self.mode
             return True
@@ -2713,7 +2719,8 @@ class OpenCodeBridgeClient:
                 self._conn_mode(pooled.candidate_conn) != self.mode
                 or pooled.workspace_mode != self.mode):
             self._retire_candidate_conn(pooled)
-        if not resumable and self._conn_mode(conn) == self.mode:
+        if (not resumable and not catalog_changed
+                and self._conn_mode(conn) == self.mode):
             # Main subprocess already loaded its protocol; only the
             # workspace files were flipped by a candidate.  Restore
             # them before prompting main again.
@@ -2778,19 +2785,23 @@ class OpenCodeBridgeClient:
         for _tool in tools or []:
             _fn = _tool.get("function") if isinstance(_tool, dict) else None
             _names.append(str((_fn or {}).get("name") or "?"))
+        _exposed_defs = None
         if companion is not None:
             # Diagnostics state the catalog OpenCode actually sees
             # (terminal exposed as shell_exec), so a
             # free-limit log proves which wire names were offered.
             from .companion import exposed_tools as _exposed
-            _names = [t["wire_name"] for t in _exposed(tools, tool_choice, companion.catalog)]
-        _diag("prompt", None, None, None, sid,
+            _exposed_defs = _exposed(tools, tool_choice, self.catalog)
+            _names = [t["wire_name"] for t in _exposed_defs]
+        _scope, _hermes_sid, _incoming = _DIAG_CTX.get()
+        _diag("prompt", _scope, _hermes_sid, _incoming, sid,
               mode="companion" if companion is not None else "acp",
               prompt_len=len(prompt), tools=len(_names),
               tool_names=",".join(_names), model=model or "unknown",
               effort=effort or "default",
-              tools_chars=len(json.dumps(tools or [],
-                                         ensure_ascii=False)))
+              tools_chars=len(json.dumps(
+                  _exposed_defs if _exposed_defs is not None else tools or [],
+                  ensure_ascii=False)))
         if companion is not None:
             companion.catalog = self.catalog
             companion.set_tools(tools, tool_choice, active_sid=sid)
@@ -3110,6 +3121,15 @@ class OpenCodeBridgeClient:
             # retire it to candidate state and resume the same
             # candidate session in this mode below (delta re-teaches
             # because candidate_mode still names the old protocol).
+            self._retire_candidate_conn(pooled)
+            conn = None
+        if (conn is not None and self.companion_mode
+                and getattr(conn, "companion", None) is not None
+                and conn.companion.catalog_changed(
+                    tools, tool_choice, self.catalog)):
+            # No context hook to reload catalog in-process (proven
+            # free-limit trigger): retire subprocess, resume same
+            # candidate session below with fresh plugin registration.
             self._retire_candidate_conn(pooled)
             conn = None
         if conn is not None and (conn.dead or conn.proc.poll() is not None):
@@ -3797,6 +3817,7 @@ class OpenCodeBridgeClient:
             raise ValueError(f"OpenCode Bridge cannot parse model id: {model!r}")
         key = (os.environ.get("HERMES_HOME", ""), scope)
         incoming = _canonical_messages(messages)
+        _DIAG_CTX.set((scope, hermes_session_id, len(incoming)))
         wait_deadline = time.monotonic() + effective_timeout(timeout_seconds)
         claimed = False
         ticket = None

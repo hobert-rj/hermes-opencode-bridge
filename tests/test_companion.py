@@ -301,6 +301,23 @@ class CompanionServerTests(unittest.TestCase):
                     "function": {"name": "missing"}}), [])
 
 
+
+class NoContextHookTests(unittest.TestCase):
+    def test_plugin_has_no_session_context_hook(self):
+        self.assertNotIn('session.hook("context"', companion.PLUGIN_TS)
+        self.assertIn('execute.before', companion.PLUGIN_TS)
+        self.assertIn('/tools', companion.PLUGIN_TS)
+
+    def test_catalog_changed_detection(self):
+        server = companion.CompanionServer("compact")
+        try:
+            server.set_tools(TOOLS, None)
+            self.assertFalse(server.catalog_changed(TOOLS, None, "compact"))
+            self.assertTrue(server.catalog_changed([], None, "compact"))
+            self.assertTrue(server.catalog_changed(TOOLS, None, "full"))
+        finally:
+            server.close()
+
 if __name__ == "__main__":
     unittest.main()
 

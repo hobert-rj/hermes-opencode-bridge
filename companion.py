@@ -364,6 +364,17 @@ class CompanionServer:
         self._thread.start()
 
     # -- bridge side ---------------------------------------------------
+    def catalog_changed(self, tools, tool_choice=None, catalog=None):
+        """True when exposed catalog differs from plugin-registered set.
+        Plugin has no session context hook (proven free-limit trigger),
+        so caller restarts subprocess/resumes session on change."""
+        if catalog in ("compact", "full") and catalog != self.catalog:
+            return True
+        exposed = exposed_tools(tools, tool_choice, self.catalog)
+        manifest = _manifest(tools) if self.catalog == "compact" else []
+        with self._cond:
+            return exposed != self._tools or manifest != self._manifest
+
     def set_tools(self, tools, tool_choice=None, active_sid=None):
         exposed = exposed_tools(tools, tool_choice, self.catalog)
         manifest = _manifest(tools) if self.catalog == "compact" else []
@@ -719,8 +730,9 @@ export default Plugin.define({
     if (!ENDPOINT || !TOKEN) throw new Error("hermes companion endpoint not configured")
     // Setup must never throw: a disabled plugin restores the native
     // catalog (fail-open).  Start fail-closed with no tools, fetch
-    // definitions, then reload; context hook retries and fails the
-    // step rather than advertising native tools.
+    // definitions, then reload once.  No session context hook:
+    // proven free-limit trigger live.  Catalog changes restart the
+    // subprocess/resume session bridge-side instead.
     let source = { version: -1, tools: [] }
     try { source = await fetchTools() } catch {}
     const apply = (editor) => {
@@ -784,21 +796,6 @@ export default Plugin.define({
     }
     await ctx.tool.transform(apply)
     await ctx.tool.reload()
-    // Dynamic tools: refresh before every provider dispatch.  A changed
-    // tool set reloads the registry; the exposed catalog is then
-    // filtered to exposed tools only, so native/execute can never reappear.
-    await ctx.session.hook("context", async (event) => {
-      const fresh = await fetchTools()
-      if (fresh.version !== source.version) {
-        source = fresh
-        await ctx.tool.reload()
-      }
-      const desired = new Set(source.tools.map((tool) => tool.wire_name))
-      if (!source.tools.length) desired.add("noop")
-      for (const name of Object.keys(event.tools || {})) {
-        if (!desired.has(name)) delete event.tools[name]
-      }
-    })
     // Defence in depth: even a hallucinated native name is refused
     // before any executor runs.
     await ctx.tool.hook("execute.before", async (event) => {
