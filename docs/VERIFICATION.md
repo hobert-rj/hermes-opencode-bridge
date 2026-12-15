@@ -1,5 +1,30 @@
 # Verification
 
+## 0.4.0 (fork release, 2026-12-15)
+
+Companion mode becomes the default tool protocol with the ACP
+envelope retained side by side (`HERMES_OPENCODE_BRIDGE_MODE=acp`),
+the provider base URL moves to the `process://opencode-bridge`
+external-process streaming marker (`relay_aware_catalog=True`;
+legacy `acp://` saved defaults still probe and canonicalize to
+`process://`), and the review-bug set around mode switching,
+parked-call lifecycle, partial parallel delivery, streaming gates
+and terminal remainders is fixed with regression tests
+(`tests/test_review_040.py`).
+
+Local evidence for this release: `python -m unittest discover -s
+tests -q` ran **253 tests, OK (2 Windows-only skips)** on Linux,
+including fake-ACP end-to-end turns in both companion and envelope
+modes, mode-switch resume/re-teach in both directions, partial
+parallel delivery, and streaming leak/remainder checks. No live
+model inference was run for 0.4.0 in this verification; the
+companion catalog-removal/free-tier proof remains the maintainer
+machine result recorded in the README, and full live
+companion/streaming confirmation on Hermes 1.0.4 is still pending
+the maintainer update. The historical upstream v0.4.0 section below
+is a different, pre-fork release and must not be attributed to this
+code.
+
 ## 0.1.0 first public release (rename / general bridge) (2026-12-14)
 
 Renamed from the free-only fork (provider `opencode-free-acp`) to

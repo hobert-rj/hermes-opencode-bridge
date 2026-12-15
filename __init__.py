@@ -8,7 +8,7 @@ from providers import register_provider
 from providers.base import OMIT_TEMPERATURE, ProviderProfile
 
 from .catalog_cache import model_context_windows
-from .constants import BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WINDOW, DEFAULT_MODEL, DISPLAY_NAME, FALLBACK_MODELS, MODEL_REASONING_EFFORTS, PROVIDER, VERSION, is_free_model_id, normalize_model_id as _normalize, opencode_command
+from .constants import BASE_URL, LEGACY_BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WINDOW, DEFAULT_MODEL, DISPLAY_NAME, FALLBACK_MODELS, MODEL_REASONING_EFFORTS, PROVIDER, VERSION, is_free_model_id, normalize_model_id as _normalize, opencode_command
 
 
 # Live catalog cache, filled by fetch_models/discover_models reading the
@@ -194,13 +194,17 @@ class OpenCodeBridgeProfile(ProviderProfile):
         return _normalize(model)
 
     def probe_models(self, *, base_url, api_key=None, timeout=5.0):
-        if not (base_url or "").startswith("acp://"):
+        # Accept the current process:// marker and the legacy acp://
+        # marker from saved defaults; canonicalize the resolved base
+        # URL to process:// so a legacy install migrates onto the
+        # streaming-capable marker instead of staying hard-blocked.
+        if not (base_url or "").startswith(("process://", "acp://")):
             return None
         try:
             models = self._refresh_live(timeout=timeout)
         except (OSError, RuntimeError, TimeoutError, ValueError):
-            return None, base_url, base_url
-        return models or None, base_url, base_url
+            return None, BASE_URL, BASE_URL
+        return models or None, BASE_URL, BASE_URL
 
     def invalidate_catalog_cache(self):
         _LIVE.update(models=None, efforts={}, labels={}, contexts={}, at=0.0, command=None)
@@ -259,11 +263,19 @@ profile.strict_client = True
 profile.login_args = ("auth", "login")
 # Client implements the stream=True chunk contract (live reasoning,
 # companion-mode live content, heartbeat, terminal finish chunk).
-# Hermes currently hard-blocks main-turn streaming for acp:// base
-# URLs; the flag is still truthful for aux/progress paths.
+# The process:// base URL plus external_process auth is Hermes'
+# intended external-process streaming marker, so main turns stream;
+# legacy acp:// saved defaults stay blocked until re-probed/resaved
+# onto process:// (probe_models canonicalizes).
 # Structured-output response formats are not honoured by the text
 # transport, so auxiliary calls should omit them up front.
 profile.supports_streaming = True
+# Relay-aware catalog: Hermes must keep serving this provider's live
+# catalog (picker/default-save) for the process:// external-process
+# relay instead of treating the unknown scheme as uncatalogued.
+# Assigned after construction like the other newer fields so older
+# Hermes ProviderProfile versions still import the plugin.
+profile.relay_aware_catalog = True
 profile.unsupported_response_formats = ("json_schema", "json_object")
 def _picker_catalog(force_refresh=False):
     try:

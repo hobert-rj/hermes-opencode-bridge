@@ -1,7 +1,7 @@
 manifest_version: 1
 name: opencode-bridge
 kind: model-provider
-version: 0.3.0
+version: 0.4.0
 requires_hermes: ">=1.0.0"
 description: Real OpenCode CLI bridge over ACP with Hermes-owned tools; all CLI models (free and paid)
 author: hobert-rj

@@ -3,12 +3,20 @@ from pathlib import Path
 
 from .launcher import resolve_opencode
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 PROVIDER = "opencode-bridge"
 DISPLAY_NAME = "OpenCode Bridge (ACP)"
-BASE_URL = "acp://opencode-bridge"
+# Hermes' external-process streaming marker: process:// (with
+# auth_type="external_process" and supports_streaming) is Hermes'
+# intended marker for a streaming external-process provider, whereas
+# acp:// hard-blocks main-turn streaming in _should_stream.  The ACP
+# transport itself is unchanged.  Legacy saved defaults carrying
+# acp://opencode-bridge are still accepted by probe_models and
+# canonicalized to BASE_URL there.
+BASE_URL = "process://opencode-bridge"
+LEGACY_BASE_URL = "acp://opencode-bridge"
 # Tool protocol modes, side by side over the same ACP transport and
-# acp:// base URL. Default "companion": companion plugin removes
+# process:// base URL. Default "companion": companion plugin removes
 # native OpenCode tools and registers Hermes tools natively in pooled
 # conversations. "acp" (alias "envelope"): previous ACP envelope
 # protocol for pooled conversations. Envelope is retained either way
@@ -18,27 +26,44 @@ BASE_URL = "acp://opencode-bridge"
 #   HERMES_OPENCODE_BRIDGE_MODE=acp
 MODE_ENV_VAR = "HERMES_OPENCODE_BRIDGE_MODE"
 DEFAULT_MODE = "companion"
-COMPANION_MODE = True  # back-compat default; runtime mode is per-client
 
 
 def resolve_mode(value=None, environ=None):
     """Canonical mode name: "companion" (default) or "acp".
     Explicit value wins, else MODE_ENV_VAR from environ/os.environ.
-    Invalid values raise ValueError: silently guessing a tool
-    protocol would reintroduce native-tool confusion or envelope
-    malformation without the operator knowing."""
+    An unset/empty environment value means the default; an explicit
+    empty value is invalid (a caller passing "" meant something and
+    silently guessing a tool protocol would reintroduce native-tool
+    confusion or envelope malformation).  Boolean spellings are
+    symmetric: 1/true/on/yes select companion, 0/false/off/no
+    select acp.  Other invalid values raise ValueError."""
     import os
+    explicit = value is not None
     raw = value
     if raw is None:
         raw = (environ if environ is not None else os.environ).get(MODE_ENV_VAR)
     if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if explicit:
+            raise ValueError(
+                f"Invalid {MODE_ENV_VAR}={raw!r}: expected "
+                "'companion' or 'acp'")
         return DEFAULT_MODE
     if isinstance(raw, bool):
         return "companion" if raw else "acp"
+    if isinstance(raw, int):
+        if raw == 1:
+            return "companion"
+        if raw == 0:
+            return "acp"
+        raise ValueError(
+            f"Invalid {MODE_ENV_VAR}={raw!r}: expected "
+            "'companion' or 'acp'")
     mode = str(raw).strip().lower().replace("-", "_")
-    if mode in ("companion", "plugin", "native"):
+    if mode in ("companion", "plugin", "native",
+                "true", "on", "yes", "1"):
         return "companion"
-    if mode in ("acp", "envelope", "legacy", "off", "false", "0"):
+    if mode in ("acp", "envelope", "legacy",
+                "false", "off", "no", "0"):
         return "acp"
     raise ValueError(
         f"Invalid {MODE_ENV_VAR}={raw!r}: expected 'companion' or 'acp'")

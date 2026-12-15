@@ -31,6 +31,13 @@ _LOG = logging.getLogger("opencode_bridge")
 TOOL_PREFIX = "hermes_"
 _MAX_BODY = 8 * 1024 * 1024
 _MAX_PARKED = 32
+# Answered/errored calls are kept only as bounded idempotency
+# tombstones for the current prompt generation; begin_prompt prunes
+# the previous generation so a stale call id can never replay an old
+# result (or permanently consume the parked-call budget / 429).
+_MAX_TOMBSTONES = 256
+_MAX_CALL_ID = 256
+_MAX_SESSION_ID = 256
 # Parallel tool calls arrive as separate executor invocations with no
 # batch-complete signal.  Collect a batch with a short quiet window;
 # a call arriving after the batch returned stays parked and is
@@ -79,13 +86,16 @@ def exposed_tools(tools, tool_choice=None):
 
 class ParkedCall:
     __slots__ = ("call_id", "session_id", "name", "arguments", "event",
-                 "result", "error", "returned", "answered", "arrived")
+                 "result", "error", "returned", "answered", "arrived",
+                 "generation")
 
-    def __init__(self, call_id, session_id, name, arguments):
+    def __init__(self, call_id, session_id, name, arguments,
+                 generation=0):
         self.call_id = call_id
         self.session_id = session_id
         self.name = name
         self.arguments = arguments
+        self.generation = generation
         self.event = threading.Event()
         self.result = None
         self.error = None
@@ -104,7 +114,9 @@ class CompanionServer:
         self._tools_version = 0
         self._tool_choice = None
         self._active_sid = None
-        self._calls = {}         # call_id -> ParkedCall
+        self._calls = {}         # (session_id, call_id) -> ParkedCall
+        self._generations = {}   # session_id -> prompt generation
+        self._aborted = set()    # (session_id, generation) aborted
         self._closed = False
         outer = self
 
@@ -126,9 +138,13 @@ class CompanionServer:
                     pass
 
             def _authorized(self):
+                # Compare as bytes: compare_digest on str raises
+                # TypeError for non-ASCII header values, which would
+                # crash the handler instead of returning 401.
                 header = self.headers.get("Authorization") or ""
                 return hmac.compare_digest(
-                    header, "Bearer " + outer.token)
+                    header.encode("utf-8", "surrogateescape"),
+                    ("Bearer " + outer.token).encode("utf-8"))
 
             def do_GET(self):
                 if not self._authorized():
@@ -184,6 +200,44 @@ class CompanionServer:
             self._active_sid = sid
             self._cond.notify_all()
 
+    def _prune_locked(self):
+        """Bound tombstones: drop oldest answered/errored calls past
+        the cap.  Live parked calls are never pruned."""
+        tombstones = sorted(
+            (c for c in self._calls.values() if c.answered or c.error),
+            key=lambda c: c.arrived)
+        excess = len(tombstones) - _MAX_TOMBSTONES
+        if excess > 0:
+            for call in tombstones[:excess]:
+                self._calls.pop((call.session_id, call.call_id), None)
+
+    def begin_prompt(self, session_id):
+        """Start a new prompt generation for one session on this
+        connection.  Previous-generation answered/errored calls for
+        the session are forgotten (stale call-id reuse parks fresh
+        instead of replaying), still-parked previous calls are
+        aborted as stale, and the aborted marker resets so the new
+        prompt's calls park normally.  Other sessions sharing the
+        connection (main vs fork) are untouched."""
+        with self._cond:
+            generation = self._generations.get(session_id, 0) + 1
+            self._generations[session_id] = generation
+            self._aborted = {(sid, gen) for sid, gen in self._aborted
+                             if sid != session_id}
+            for key, call in list(self._calls.items()):
+                if call.session_id != session_id:
+                    continue
+                if call.answered or call.error:
+                    del self._calls[key]
+                elif call.generation != generation:
+                    call.error = "stale parked call from a previous prompt"
+                    call.event.set()
+            if session_id:
+                self._active_sid = session_id
+            self._prune_locked()
+            self._cond.notify_all()
+            return generation
+
     def _park(self, payload):
         """Executor entry: validate, park, block until Hermes answers."""
         if not isinstance(payload, dict):
@@ -195,7 +249,11 @@ class CompanionServer:
         call_id = payload.get("callID")
         session_id = payload.get("sessionID")
         arguments = payload.get("input")
-        if not name or not isinstance(call_id, str) or not call_id:
+        if (not name or len(name) > 128
+                or not isinstance(call_id, str) or not call_id
+                or len(call_id) > _MAX_CALL_ID
+                or not isinstance(session_id, str)
+                or len(session_id) > _MAX_SESSION_ID):
             return 400, {"error": "invalid call identity"}
         if not isinstance(arguments, dict):
             return 400, {"error": "tool input must be an object"}
@@ -213,19 +271,33 @@ class CompanionServer:
                              "foreign session session_hash=%s",
                              _short(session_id))
                 return 403, {"error": "foreign session"}
-            existing = self._calls.get(call_id)
-            if existing is not None:
+            generation = self._generations.get(session_id, 0)
+            if (session_id, generation) in self._aborted:
+                # This prompt generation was aborted (mismatch /
+                # timeout / cancel): late executor calls must fail
+                # fast, never park waiting for a Hermes turn that
+                # already reseeded.
+                return 409, {"error": "parked prompt was aborted"}
+            existing = self._calls.get((session_id, call_id))
+            if existing is not None and existing.generation == generation:
                 if (existing.name != name
-                        or existing.arguments != arguments
-                        or existing.session_id != session_id):
+                        or existing.arguments != arguments):
                     return 409, {"error": "call id reuse with new input"}
                 call = existing  # HTTP retry of same call: same park
             else:
-                live = [c for c in self._calls.values() if not c.answered]
+                if existing is not None:
+                    # Stale tombstone from a previous generation that
+                    # begin_prompt did not prune (session switch):
+                    # replace it, never replay its result/error.
+                    del self._calls[(session_id, call_id)]
+                live = [c for c in self._calls.values()
+                        if not c.answered and not c.error]
                 if len(live) >= _MAX_PARKED:
                     return 429, {"error": "too many parked calls"}
-                call = ParkedCall(call_id, session_id, name, arguments)
-                self._calls[call_id] = call
+                call = ParkedCall(call_id, session_id, name, arguments,
+                                  generation=generation)
+                self._calls[(session_id, call_id)] = call
+                self._prune_locked()
                 _LOG.info("opencode-bridge path=companion-park "
                           "session_hash=%s call_hash=%s tool_hash=%s",
                           _short(session_id), _short(call_id),
@@ -236,63 +308,91 @@ class CompanionServer:
             return 409, {"error": call.error}
         return 200, {"output": call.result if call.result is not None else ""}
 
-    def wait_batch(self, deadline, cancelled=None):
+    def wait_batch(self, deadline, cancelled=None, session_id=None):
         """Wait for the next unreturned parked batch.
 
-        Returns list[ParkedCall] (possibly empty on deadline/cancel).
-        The caller races this against prompt completion."""
+        Returns list[ParkedCall] (possibly empty on deadline/cancel/
+        abort).  The caller races this against prompt completion.
+        Only calls for session_id (when given) are returned, so a
+        fork batch can never be handed to the main turn or vice
+        versa.  The parallel quiet window is capped from the first
+        call's arrival: trickling siblings cannot extend the batch
+        (and the segment) indefinitely."""
+        def ready_locked():
+            return [c for c in self._calls.values()
+                    if not c.returned and not c.answered and not c.error
+                    and (session_id is None
+                         or c.session_id == session_id)]
         with self._cond:
             while True:
                 if self._closed:
                     return []
                 if cancelled is not None and cancelled.is_set():
                     return []
-                ready = [c for c in self._calls.values()
-                         if not c.returned and not c.answered
-                         and not c.error]
+                ready = ready_locked()
                 if ready:
-                    # Quiet window for parallel siblings.
+                    first = min(c.arrived for c in ready)
                     quiet_until = min(
-                        deadline,
-                        max(c.arrived for c in ready)
-                        + _BATCH_QUIET_SECONDS)
+                        deadline, first + _BATCH_QUIET_SECONDS)
                     while time.monotonic() < quiet_until:
                         self._cond.wait(
                             max(0.0, quiet_until - time.monotonic()))
-                        ready = [c for c in self._calls.values()
-                                 if not c.returned and not c.answered
-                                 and not c.error]
-                        quiet_until = min(
-                            deadline,
-                            max(c.arrived for c in ready)
-                            + _BATCH_QUIET_SECONDS)
+                        if self._closed or (
+                                cancelled is not None
+                                and cancelled.is_set()):
+                            return []
+                        ready = ready_locked()
+                        if not ready:
+                            break  # aborted/delivered during quiet
+                    if not ready:
+                        continue
                     ready.sort(key=lambda c: c.arrived)
                     for call in ready:
                         call.returned = True
                     return ready
+                # Aborted generation with nothing ready: fail fast
+                # instead of waiting out the segment deadline.
+                if session_id is not None and (
+                        session_id,
+                        self._generations.get(session_id, 0)) in self._aborted:
+                    return []
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return []
                 self._cond.wait(min(0.1, remaining))
 
-    def unreturned(self):
+    def unreturned(self, session_id=None):
         with self._cond:
             return [c for c in self._calls.values()
-                    if not c.returned and not c.answered and not c.error]
+                    if not c.returned and not c.answered and not c.error
+                    and (session_id is None
+                         or c.session_id == session_id)]
 
-    def parked(self):
+    def parked(self, session_id=None):
         with self._cond:
             return [c for c in self._calls.values()
-                    if not c.answered and not c.error]
+                    if not c.answered and not c.error
+                    and (session_id is None
+                         or c.session_id == session_id)]
 
-    def deliver(self, results):
+    def get_call(self, call_id, session_id=None):
+        with self._cond:
+            if session_id is not None:
+                return self._calls.get((session_id, call_id))
+            matches = [c for c in self._calls.values()
+                       if c.call_id == call_id]
+            return matches[0] if len(matches) == 1 else None
+
+    def deliver(self, results, session_id=None):
         """Deliver Hermes tool results {call_id: text}.  Each call is
         answered at most once; unknown/duplicate ids are reported, not
         silently re-executed.  Returns (delivered, unknown)."""
         delivered, unknown = [], []
         with self._cond:
             for call_id, text in results.items():
-                call = self._calls.get(call_id)
+                call = (self._calls.get((session_id, call_id))
+                        if session_id is not None
+                        else self.get_call(call_id))
                 if call is None or call.answered or call.error:
                     unknown.append(call_id)
                     continue
@@ -303,21 +403,40 @@ class CompanionServer:
                 delivered.append(call_id)
                 _LOG.info("opencode-bridge path=companion-deliver "
                           "call_hash=%s", _short(call_id))
+            self._prune_locked()
             self._cond.notify_all()
         return delivered, unknown
 
-    def abort(self, reason="bridge aborted the parked tool call"):
+    def abort(self, reason="bridge aborted the parked tool call",
+              session_id=None):
+        """Abort parked calls, optionally only one session's (main
+        vs fork share a connection/server: aborting the fork must
+        not kill a parked main prompt).  The session's current
+        generation is marked aborted so late executor calls for the
+        dead prompt fail fast instead of parking forever; the next
+        begin_prompt resets it."""
         with self._cond:
+            if session_id is not None:
+                self._aborted.add(
+                    (session_id,
+                     self._generations.get(session_id, 0)))
             for call in self._calls.values():
+                if session_id is not None and call.session_id \
+                        not in (session_id, ""):
+                    continue
                 if not call.answered and not call.error:
                     call.error = reason
                     call.event.set()
+            self._prune_locked()
             self._cond.notify_all()
 
-    def forget_answered(self):
+    def forget_answered(self, session_id=None):
         with self._cond:
-            self._calls = {cid: c for cid, c in self._calls.items()
-                           if not c.answered and not c.error}
+            self._calls = {
+                key: c for key, c in self._calls.items()
+                if not (c.answered or c.error)
+                or (session_id is not None
+                    and c.session_id != session_id)}
 
     def close(self):
         with self._cond:
@@ -367,6 +486,20 @@ export default Plugin.define({
       try {
         for (const tool of editor.list()) editor.remove(tool.id)
       } catch {}
+      if (!source.tools.length) {
+        // Empty catalog: an empty tool snapshot triggered free-tier
+        // refusal (proven live), so keep one inert placeholder.  It
+        // never parks to Hermes; calling it just explains that no
+        // Hermes tools are available this turn.
+        try { editor.add({
+          name: "hermes_noop",
+          description: "No Hermes tools are available this turn. Do not call this; answer normally.",
+          input: { type: "object", properties: {} },
+          output: { type: "string" },
+          options: { codemode: false },
+          execute: async () => ({ output: "No Hermes tools are available this turn; answer normally without tools." }),
+        }) } catch {}
+      }
       for (const tool of source.tools) {
         try { editor.add({
           name: tool.wire_name,
@@ -418,6 +551,7 @@ export default Plugin.define({
         await ctx.tool.reload()
       }
       const desired = new Set(source.tools.map((tool) => tool.wire_name))
+      if (!source.tools.length) desired.add("hermes_noop")
       for (const name of Object.keys(event.tools || {})) {
         if (!desired.has(name)) delete event.tools[name]
       }
@@ -426,6 +560,7 @@ export default Plugin.define({
     // before any executor runs.
     await ctx.tool.hook("execute.before", async (event) => {
       const desired = new Set(source.tools.map((tool) => tool.wire_name))
+      if (!source.tools.length) desired.add("hermes_noop")
       if (!desired.has(String(event.tool))) {
         throw new Error("native OpenCode tools are disabled in this Hermes conversation; use the hermes_* tools")
       }
