@@ -54,7 +54,7 @@ for line in sys.stdin:
             continue
         result = {"protocolVersion": 1, "agentCapabilities": {}}
     elif method == "session/new":
-        result = {"sessionId": SESSION_ID, "configOptions": config()}; log({"event": "session/new", "session": SESSION_ID})
+        result = {"sessionId": SESSION_ID, "configOptions": config()}; log({"event": "session/new", "session": SESSION_ID, "cwd": request["params"].get("cwd")})
     elif method == "session/fork":
         result = {"sessionId": SESSION_ID + "-fork", "configOptions": config()}
         log({"event": "session/fork", "session": SESSION_ID + "-fork", "from": request["params"]["sessionId"]})

@@ -17,14 +17,23 @@ class SessionReuseTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.log = str(Path(self.tmp.name) / "fake.log")
+        self._saved_env = {k: os.environ.get(k) for k in
+                           ("FAKE_ACP_LOG", "XDG_DATA_HOME", "HERMES_HOME")}
         os.environ["FAKE_ACP_LOG"] = self.log
+        # Bridge workspaces live under the data home; isolate them.
+        os.environ["XDG_DATA_HOME"] = str(Path(self.tmp.name) / "data")
+        os.environ["HERMES_HOME"] = str(Path(self.tmp.name) / "profile")
         acp._POOL.clear()
 
     def tearDown(self):
         for pooled in list(acp._POOL.values()):
             pooled.conn.close()
         acp._POOL.clear()
-        os.environ.pop("FAKE_ACP_LOG", None)
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         self.tmp.cleanup()
 
     def client(self):
@@ -254,3 +263,81 @@ class SessionReuseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkspaceIsolationTests(unittest.TestCase):
+    setUp = SessionReuseTests.setUp
+    tearDown = SessionReuseTests.tearDown
+    client = SessionReuseTests.client
+    records = SessionReuseTests.records
+    call = SessionReuseTests.call
+    def test_unique_workspace_per_scope_with_config_and_cleanup_on_reap(self):
+        self.call([{"role": "user", "content": "one"}], scope="scope-a")
+        self.call([{"role": "user", "content": "two"}], scope="scope-b")
+        news = [r for r in self.records() if r["event"] == "session/new"]
+        cwds = [r["cwd"] for r in news]
+        self.assertEqual(len(cwds), 2)
+        self.assertNotEqual(cwds[0], cwds[1])
+        for cwd in cwds:
+            self.assertNotEqual(cwd, str(ROOT / "workspace"))
+            # Durable data-home path: <data>/opencode-bridge/<profile>/<scope>
+            parts = Path(cwd).parts
+            self.assertEqual(parts[-4:-2], ("data", "opencode-bridge"))
+            self.assertEqual(len(parts[-2]), 12)   # profile hash
+            self.assertEqual(len(parts[-1]), 16)   # scope hash
+            config = json.loads((Path(cwd) / "opencode.json").read_text())
+            self.assertIn({"action": "*", "resource": "*", "effect": "deny"},
+                          config["permissions"])
+        self.assertEqual(Path(cwds[0]).parent, Path(cwds[1]).parent)
+        # Idle reap deletes ACP sessions and removes workspaces.
+        for pooled in acp._POOL.values():
+            pooled.last_used -= acp._POOL_IDLE_SECONDS + 1
+        with acp._POOL_LOCK:
+            acp._pool_reap_locked()
+        self.assertEqual(acp._POOL, {})
+        deletes = [r for r in self.records() if r["event"] == "session/delete"]
+        self.assertEqual(len(deletes), 2)
+        for cwd in cwds:
+            self.assertFalse(Path(cwd).exists())
+
+    def test_stateless_call_deletes_session_and_workspace(self):
+        self.call([{"role": "user", "content": "aux"}], scope=None)
+        news = [r for r in self.records() if r["event"] == "session/new"]
+        deletes = [r for r in self.records() if r["event"] == "session/delete"]
+        self.assertEqual(len(news), 1)
+        self.assertEqual([d["session"] for d in deletes], [news[0]["session"]])
+        self.assertFalse(Path(news[0]["cwd"]).exists())
+
+    def test_data_home_platforms(self):
+        env = {"HOME": "/home/u", "USERPROFILE": r"C:\Users\u",
+               "LOCALAPPDATA": r"C:\Users\u\AppData\Local"}
+        self.assertEqual(acp._bridge_data_home({**env, "XDG_DATA_HOME": "/xdg"}, "linux"),
+                         "/xdg/opencode-bridge")
+        self.assertEqual(acp._bridge_data_home(env, "linux"),
+                         "/home/u/.local/share/opencode-bridge")
+        self.assertEqual(acp._bridge_data_home(env, "darwin"),
+                         "/home/u/Library/Application Support/opencode-bridge")
+        self.assertTrue(acp._bridge_data_home(env, "win32").endswith("opencode-bridge"))
+        self.assertIn("AppData", acp._bridge_data_home(env, "win32"))
+        # Relative XDG is invalid per spec; fall back to home-tree path.
+        self.assertEqual(acp._bridge_data_home({**env, "XDG_DATA_HOME": "rel"}, "linux"),
+                         "/home/u/.local/share/opencode-bridge")
+
+    def test_same_scope_recreated_workspace_same_path(self):
+        self.call([{"role": "user", "content": "one"}], scope="scope-a")
+        for pooled in acp._POOL.values():
+            pooled.last_used -= acp._POOL_IDLE_SECONDS + 1
+        with acp._POOL_LOCK:
+            acp._pool_reap_locked()
+        self.call([{"role": "user", "content": "two"}], scope="scope-a")
+        cwds = [r["cwd"] for r in self.records() if r["event"] == "session/new"]
+        self.assertEqual(len(cwds), 2)
+        self.assertEqual(cwds[0], cwds[1])  # same conversation, same project
+
+    def test_discovery_session_deleted(self):
+        self.client().list_models(timeout_seconds=10)
+        news = [r for r in self.records() if r["event"] == "session/new"]
+        deletes = [r for r in self.records() if r["event"] == "session/delete"]
+        self.assertEqual(len(news), 1)
+        self.assertEqual(len(deletes), 1)
+        self.assertFalse(Path(news[0]["cwd"]).exists())

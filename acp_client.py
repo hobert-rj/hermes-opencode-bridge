@@ -10,7 +10,9 @@ import math
 import os
 import re
 import queue
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -90,6 +92,28 @@ class Record(SimpleNamespace):
 
 def child_environment():
     return {key: value for key, value in os.environ.items() if key in CHILD_ENV_NAMES}
+
+
+def _bridge_data_home(env=None, platform=None):
+    """Durable per-user data dir for bridge workspaces.
+
+    OpenCode derives project identity from the session cwd, so the
+    workspace must be a stable home-tree path per conversation, not a
+    shared plugin directory (one project bucket for every chat) and not
+    /tmp (swept/archived, first-seen state hard to reason about).
+    """
+    env = os.environ if env is None else env
+    platform = sys.platform if platform is None else platform
+    xdg = env.get("XDG_DATA_HOME", "")
+    if xdg and os.path.isabs(xdg):
+        return os.path.join(xdg, "opencode-bridge")
+    home = env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~")
+    if platform.startswith("win"):
+        base = env.get("LOCALAPPDATA") or env.get("APPDATA") or os.path.join(home, "AppData", "Local")
+        return os.path.join(base, "opencode-bridge")
+    if platform == "darwin":
+        return os.path.join(home, "Library", "Application Support", "opencode-bridge")
+    return os.path.join(home, ".local", "share", "opencode-bridge")
 
 
 def effective_timeout(value):
@@ -308,13 +332,23 @@ def parse_tool_calls(text, tools=None, tool_choice=None):
 class _Connection:
     """One opencode acp subprocess + one ACP session. Reusable across
     prompts (pool) or one-shot (discovery/aux)."""
-    def __init__(self, client, timeout_seconds):
+    def __init__(self, client, timeout_seconds, workspace=None, owned_workspace=False):
         if client._cancelled.is_set():
             raise RuntimeError("OpenCode ACP request was cancelled")
         self.client = client
+        # Unique cwd per conversation: OpenCode derives project identity
+        # (and free-limit bucketing) from the directory, so one shared
+        # plugin workspace makes every Hermes chat collide in a single
+        # project. The template workspace only supplies opencode.json.
+        self.workspace = workspace or client.workspace
+        self.owned_workspace = owned_workspace
+        self.sid = None
+        self.dead = False
+        self._closed = False
         try:
-            self.owner = ProcessTree(client.command, client.args, cwd=client.workspace, env=child_environment())
+            self.owner = ProcessTree(client.command, client.args, cwd=self.workspace, env=child_environment())
         except OSError as exc:
+            self._cleanup_workspace()
             raise RuntimeError(f"Could not launch/contain OpenCode ACP executable {client.command!r}; "
                                "check its installation or set HERMES_OPENCODE_ACP_COMMAND to its absolute path") from exc
         self.proc = self.owner.proc
@@ -350,7 +384,7 @@ class _Connection:
             self.request("initialize", {"protocolVersion": 1,
                     "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
                     "clientInfo": {"name": "hermes-opencode-bridge", "version": VERSION}}, timeout_seconds)
-            self.session = self.request("session/new", {"cwd": client.workspace, "mcpServers": []}, timeout_seconds)
+            self.session = self.request("session/new", {"cwd": self.workspace, "mcpServers": []}, timeout_seconds)
             if not isinstance(self.session.get("sessionId"), str) or not self.session["sessionId"]:
                 raise RuntimeError("OpenCode ACP did not return a session ID")
             self.sid = self.session["sessionId"]
@@ -398,10 +432,33 @@ class _Connection:
             return message.get("result") or {}
         raise TimeoutError(f"OpenCode ACP timed out during {method}")
 
+    def _cleanup_workspace(self):
+        if getattr(self, "owned_workspace", False):
+            shutil.rmtree(self.workspace, ignore_errors=True)
+            # Prune now-empty <profile-hash>/ and data-home parents;
+            # rmdir fails harmlessly while siblings are still active.
+            parent = os.path.dirname(self.workspace)
+            for _ in range(2):
+                try:
+                    os.rmdir(parent)
+                except OSError:
+                    break
+                parent = os.path.dirname(parent)
+            self.owned_workspace = False
+
     def close(self):
-        if getattr(self, "dead", False) and getattr(self, "_closed", False):
+        if getattr(self, "_closed", False):
             return
         self._closed = True
+        # Delete the ACP session so bridge chats do not accumulate in
+        # OpenCode's GUI/database. Best-effort: a dead/cancelled process
+        # cannot answer, and cleanup must never mask the real result.
+        if getattr(self, "sid", None) and not self.dead and self.proc.poll() is None:
+            for method in ("session/close", "session/delete"):
+                try:
+                    self.request(method, {"sessionId": self.sid}, 3)
+                except Exception:
+                    pass
         self.dead = True
         try:
             self.owner.stop()
@@ -417,6 +474,7 @@ class _Connection:
                 stream.close()
         except Exception:
             pass
+        self._cleanup_workspace()
         with self.client._lock:
             self.client._processes.discard(self.owner)
             if not self.client._processes:
@@ -498,11 +556,49 @@ class OpenCodeBridgeClient:
     def close(self):
         self.cancel()
 
+    def _make_workspace(self, identity):
+        """Durable workspace for one conversation/call, seeded with the
+        bridge opencode.json (native-tool deny, no OpenCode compaction).
+
+        Path: <data-home>/opencode-bridge/<profile-hash>/<scope-hash>/
+        (identity is "<HERMES_HOME>|<scope...>"; stateless/discovery
+        identities carry a uuid, so they are unique per call). One
+        conversation = one OpenCode project, like a normal folder per
+        task; the shared plugin workspace collided every chat into a
+        single project whose free-limit bucket exhausted. Removed when
+        the connection closes (session close/delete happens first)."""
+        profile, _, scope = identity.partition("|")
+        profile_hash = hashlib.sha256((profile or "default").encode()).hexdigest()[:12]
+        scope_hash = hashlib.sha256((scope or identity).encode()).hexdigest()[:16]
+        parent = os.path.join(_bridge_data_home(), profile_hash)
+        os.makedirs(parent, exist_ok=True)
+        path = os.path.join(parent, scope_hash)
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            # Concurrent same-scope connection or crash leftover: never
+            # share/delete another connection's cwd; claim a sibling.
+            path = os.path.join(parent, f"{scope_hash}-{uuid.uuid4().hex[:8]}")
+            os.mkdir(path, 0o700)
+        template = os.path.join(self.workspace, "opencode.json")
+        if os.path.isfile(template):
+            shutil.copyfile(template, os.path.join(path, "opencode.json"))
+        return path
+
+    def _connect(self, timeout_seconds, identity):
+        workspace = self._make_workspace(identity)
+        try:
+            return _Connection(self, timeout_seconds, workspace=workspace, owned_workspace=True)
+        except BaseException:
+            shutil.rmtree(workspace, ignore_errors=True)
+            raise
+
     @contextmanager
-    def _session(self, timeout_seconds):
+    def _session(self, timeout_seconds, identity="discovery"):
         if self._cancelled.is_set():
             raise RuntimeError("OpenCode ACP request was cancelled")
-        conn = _Connection(self, timeout_seconds)
+        conn = self._connect(timeout_seconds,
+                             os.environ.get("HERMES_HOME", "") + "|" + identity + "|" + uuid.uuid4().hex)
         try:
             yield conn.session, lambda m, p, **kw: conn.request(m, p, timeout_seconds, **kw)
         finally:
@@ -627,7 +723,8 @@ class OpenCodeBridgeClient:
         canonical = decode_model_id(model)
         if not canonical:
             raise ValueError(f"OpenCode Bridge cannot parse model id: {model!r}")
-        conn = _Connection(self, timeout_seconds)
+        conn = self._connect(timeout_seconds,
+                             os.environ.get("HERMES_HOME", "") + "|stateless|" + uuid.uuid4().hex)
         try:
             self._configure(conn, canonical, effort, timeout_seconds)
             return self._prompt_on(conn, prompt, timeout_seconds)
@@ -637,7 +734,7 @@ class OpenCodeBridgeClient:
     def _run_forked(self, pooled, delta, timeout_seconds):
         """ACP session/fork from main: warm prefix/affinity, main intact."""
         conn = pooled.conn
-        forked = conn.request("session/fork", {"sessionId": conn.sid, "cwd": self.workspace, "mcpServers": []}, timeout_seconds)
+        forked = conn.request("session/fork", {"sessionId": conn.sid, "cwd": conn.workspace, "mcpServers": []}, timeout_seconds)
         fork_sid = forked.get("sessionId")
         if not fork_sid:
             raise RuntimeError("OpenCode ACP fork returned no session ID")
@@ -713,7 +810,8 @@ class OpenCodeBridgeClient:
                     return self._run_prompt(render_prompt(messages, tools, tool_choice),
                                             model=model, timeout_seconds=timeout_seconds, effort=effort)
         # First call for this conversation (or pooled process died).
-        conn = _Connection(self, timeout_seconds)
+        conn = self._connect(timeout_seconds,
+                             os.environ.get("HERMES_HOME", "") + "|" + scope)
         try:
             self._configure(conn, canonical_model, effort, timeout_seconds)
             answer, reasoning = self._prompt_on(
