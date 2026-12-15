@@ -29,6 +29,45 @@ from .launcher import ProcessTree
 
 BRIDGE_MODE = "build"
 _LOG = logging.getLogger("opencode_bridge")
+# Seeded companion plugin carries a version stamp header, and each
+# workspace a .hermes-bridge-version stamp file, so a stale seeded
+# file (e.g. the pre-0.4.2 context-hook plugin left in a durable
+# per-conversation workspace after a plugin update) is identifiable
+# on disk and always overwritten when its content differs.
+_PLUGIN_STAMP = (
+    f"// hermes-opencode-bridge companion plugin v{VERSION}"
+    " - seeded file, overwritten when content differs\n")
+_VERSION_STAMP_FILE = ".hermes-bridge-version"
+
+
+def _plugin_source():
+    return _PLUGIN_STAMP + PLUGIN_TS.lstrip("\n")
+
+
+def _write_if_differs(path, content):
+    """Atomically write content only when the file differs.
+    Returns True when written.  Identical content keeps the old
+    mtime, so re-seeding a current workspace never churns files a
+    live OpenCode subprocess may be watching."""
+    data = content.encode("utf-8")
+    try:
+        with open(path, "rb") as fh:
+            if fh.read() == data:
+                return False
+    except OSError:
+        pass
+    tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return True
 MAX_FRAME = 4 * 1024 * 1024
 # Bounded transport queues: a pooled connection sits idle between
 # Hermes turns while its subprocess may keep emitting notifications.
@@ -993,6 +1032,13 @@ class _Connection:
         # plugin workspace makes every Hermes chat collide in a single
         # project. The template workspace only supplies opencode.json.
         self.workspace = workspace or client.workspace
+        # Bridge version whose seeded plugin/config this subprocess
+        # loaded at spawn.  A pooled connection surviving a plugin
+        # update/reload (gateway reload keeps the process and pool)
+        # carries an older stamp and must be restarted/resumed
+        # before prompting, or it keeps running the stale plugin
+        # (e.g. pre-0.4.2 context hook) from memory.
+        self.plugin_version = VERSION
         self.owned_workspace = owned_workspace
         self.sid = None
         self.resumed = False
@@ -2282,17 +2328,23 @@ class OpenCodeBridgeClient:
         # scope concurrency is serialized by the pool/creation locks,
         # and stateless identities carry a uuid, so reuse is safe.
         os.makedirs(path, mode=0o700, exist_ok=True)
-        return self._sync_workspace_mode(path, companion, tools, tool_choice)
+        self._sync_workspace_mode(path, companion, tools, tool_choice)
+        return path
 
     def _sync_workspace_mode(self, path, companion, tools=None,
                              tool_choice=None):
-        """Write workspace config/plugin for one protocol mode.
+        """Seed workspace config/plugin for one protocol mode,
+        overwriting any file whose content differs (stale plugin
+        from an older bridge version, stale policy, stale version
+        stamp).  Returns True when any seeded file changed, so a
+        live subprocess that loaded the old files can be restarted.
 
         Main and candidate subprocesses share this workspace, so
         callers must retire any live opposite-protocol connection
         before flipping it (see _ensure_main_mode/_ensure_candidate_
         mode): a new subprocess must never start in a workspace
         whose plugin/policy belong to the other protocol."""
+        changed = False
         template = os.path.join(self.workspace, "opencode.json")
         config = {}
         if os.path.isfile(template):
@@ -2329,10 +2381,7 @@ class OpenCodeBridgeClient:
             plugin_dir = os.path.join(path, ".opencode", "plugin")
             os.makedirs(plugin_dir, mode=0o700, exist_ok=True)
             plugin_path = os.path.join(plugin_dir, "hermes-bridge.ts")
-            tmp = plugin_path + f".tmp.{os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(PLUGIN_TS)
-            os.replace(tmp, plugin_path)
+            changed |= _write_if_differs(plugin_path, _plugin_source())
         else:
             config.pop("plugins", None)
             # Mode switch companion -> acp on same pooled workspace:
@@ -2342,12 +2391,14 @@ class OpenCodeBridgeClient:
             try:
                 os.unlink(os.path.join(
                     path, ".opencode", "plugin", "hermes-bridge.ts"))
+                changed = True
             except OSError:
                 pass
-        with open(os.path.join(path, "opencode.json"), "w",
-                  encoding="utf-8") as fh:
-            json.dump(config, fh)
-        return path
+        changed |= _write_if_differs(
+            os.path.join(path, "opencode.json"), json.dumps(config))
+        changed |= _write_if_differs(
+            os.path.join(path, _VERSION_STAMP_FILE), VERSION + "\n")
+        return changed
 
     def _connect(self, timeout_seconds, identity):
         workspace = self._make_workspace(identity)
@@ -2706,11 +2757,33 @@ class OpenCodeBridgeClient:
         catalog_changed = bool(
             self.companion_mode and getattr(conn, "companion", None) is not None
             and conn.companion.catalog_changed(tools, tool_choice, self.catalog))
-        if (not resumable and not catalog_changed
+        # Stale seeded files / stale subprocess: a pooled connection
+        # can survive a bridge update (gateway plugin reload keeps
+        # the process and pool), still running the old companion
+        # plugin from memory while the durable workspace holds the
+        # old file.  Re-seed (overwrite on difference) and restart
+        # the subprocess/resume the same session when either the
+        # files changed or the connection's version stamp is old.
+        # A live parked prompt pins the subprocess: defer the
+        # restart until it clears (the version stamp still differs
+        # next turn, so the restart is not lost by re-seeding now).
+        stale_conn = (
+            getattr(conn, "plugin_version", None) != VERSION
+            and not _parked_live(pooled.parked)
+            and not _parked_live(pooled.fork_parked))
+        workspace_changed = False
+        if (not resumable and not catalog_changed and not stale_conn
                 and self._conn_mode(conn) == self.mode
                 and pooled.workspace_mode in (None, self.mode)):
-            pooled.workspace_mode = self.mode
-            return True
+            workspace_changed = self._sync_workspace_mode(
+                conn.workspace, self.companion_mode, tools, tool_choice)
+            if not workspace_changed:
+                pooled.workspace_mode = self.mode
+                return True
+            if (_parked_live(pooled.parked)
+                    or _parked_live(pooled.fork_parked)):
+                pooled.workspace_mode = self.mode
+                return True
         # Workspace flip and/or connection replacement: no live
         # opposite-protocol candidate may keep using the workspace.
         if _parked_live(pooled.candidate_parked):
@@ -2720,6 +2793,7 @@ class OpenCodeBridgeClient:
                 or pooled.workspace_mode != self.mode):
             self._retire_candidate_conn(pooled)
         if (not resumable and not catalog_changed
+                and not stale_conn and not workspace_changed
                 and self._conn_mode(conn) == self.mode):
             # Main subprocess already loaded its protocol; only the
             # workspace files were flipped by a candidate.  Restore
@@ -3125,11 +3199,15 @@ class OpenCodeBridgeClient:
             conn = None
         if (conn is not None and self.companion_mode
                 and getattr(conn, "companion", None) is not None
-                and conn.companion.catalog_changed(
-                    tools, tool_choice, self.catalog)):
+                and not _parked_live(pooled.candidate_parked)
+                and (getattr(conn, "plugin_version", None) != VERSION
+                     or conn.companion.catalog_changed(
+                         tools, tool_choice, self.catalog))):
             # No context hook to reload catalog in-process (proven
-            # free-limit trigger): retire subprocess, resume same
-            # candidate session below with fresh plugin registration.
+            # free-limit trigger), and a candidate subprocess from
+            # an older bridge version still runs its stale seeded
+            # plugin: retire subprocess, resume same candidate
+            # session below with fresh plugin registration.
             self._retire_candidate_conn(pooled)
             conn = None
         if conn is not None and (conn.dead or conn.proc.poll() is not None):

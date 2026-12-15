@@ -174,6 +174,42 @@ class CompanionTests(unittest.TestCase):
         self.assertTrue(all(p["effect"] == "allow"
                             for p in config["policies"][1:]))
         self.assertNotIn("permissions", config)
+        self.assertIn(f"companion plugin v{acp.VERSION}", text)
+        self.assertEqual(
+            (workspace / ".hermes-bridge-version").read_text(),
+            acp.VERSION + "\n")
+
+    def test_stale_pooled_plugin_restarts_and_reseeds(self):
+        # Live failure 2026-12-15: after updating to 0.4.2, durable
+        # workspaces still held the pre-0.4.2 context-hook plugin
+        # and the pooled subprocess kept running it.  A stale
+        # version stamp / stale seeded file must re-seed and
+        # restart the subprocess, resuming the same session.
+        self.call([{"role": "user", "content": "hi"}], scenario="normal")
+        pooled = next(iter(acp._POOL.values()))
+        workspace = Path(pooled.conn.workspace)
+        plugin = workspace / ".opencode" / "plugin" / "hermes-bridge.ts"
+        plugin.write_text(
+            '// stale\nawait ctx.session.hook("context", async () => {})\n')
+        (workspace / ".hermes-bridge-version").write_text("0.4.1\n")
+        pooled.conn.plugin_version = "0.4.1"
+        r = self.call(
+            [{"role": "user", "content": "hi"},
+             {"role": "assistant", "content": "FAKE_ACP_OK"},
+             {"role": "user", "content": "again"}],
+            scenario="normal")
+        self.assertEqual(r.choices[0].message.content, "FAKE_ACP_OK")
+        text = plugin.read_text()
+        self.assertNotIn('session.hook("context"', text)
+        self.assertIn(f"companion plugin v{acp.VERSION}", text)
+        self.assertEqual(
+            (workspace / ".hermes-bridge-version").read_text(),
+            acp.VERSION + "\n")
+        pooled = next(iter(acp._POOL.values()))
+        self.assertEqual(pooled.conn.plugin_version, acp.VERSION)
+        resumes = [r for r in self.records()
+                   if r["event"] == "session/resume"]
+        self.assertEqual(len(resumes), 1)
 
     def test_flag_off_envelope_path(self):
         os.environ["HERMES_OPENCODE_BRIDGE_MODE"] = "acp"
@@ -307,6 +343,45 @@ class NoContextHookTests(unittest.TestCase):
         self.assertNotIn('session.hook("context"', companion.PLUGIN_TS)
         self.assertIn('execute.before', companion.PLUGIN_TS)
         self.assertIn('/tools', companion.PLUGIN_TS)
+
+    def test_sync_overwrites_stale_seed_only_when_differs(self):
+        client = acp.OpenCodeBridgeClient(
+            command=sys.executable, args=["-c", "pass"])
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            plugin = (workspace / ".opencode" / "plugin"
+                      / "hermes-bridge.ts")
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text(
+                'await ctx.session.hook("context", async () => {})\n')
+            (workspace / "opencode.json").write_text(
+                '{"policies": [{"action": "tool.use",'
+                ' "resource": "hermes_*:*", "effect": "allow"}]}')
+            (workspace / ".hermes-bridge-version").write_text("0.4.1\n")
+            changed = client._sync_workspace_mode(
+                str(workspace), True, TOOLS, None)
+            self.assertTrue(changed)
+            text = plugin.read_text()
+            self.assertNotIn('session.hook("context"', text)
+            self.assertIn(f"companion plugin v{acp.VERSION}", text)
+            config = json.loads((workspace / "opencode.json").read_text())
+            resources = [p["resource"] for p in config["policies"]]
+            self.assertIn("check_connection:*", resources)
+            self.assertNotIn("hermes_*:*", resources)
+            self.assertEqual(
+                (workspace / ".hermes-bridge-version").read_text(),
+                acp.VERSION + "\n")
+            # Identical re-seed writes nothing (mtime preserved).
+            mtime = plugin.stat().st_mtime_ns
+            self.assertFalse(client._sync_workspace_mode(
+                str(workspace), True, TOOLS, None))
+            self.assertEqual(plugin.stat().st_mtime_ns, mtime)
+            # ACP mode removes the stale plugin, then is stable.
+            self.assertTrue(client._sync_workspace_mode(
+                str(workspace), False, TOOLS, None))
+            self.assertFalse(plugin.exists())
+            self.assertFalse(client._sync_workspace_mode(
+                str(workspace), False, TOOLS, None))
 
     def test_catalog_changed_detection(self):
         server = companion.CompanionServer("compact")

@@ -6,6 +6,10 @@ This is an unofficial community integration, not an OpenCode or Nous Research pr
 
 > **Fork/rename, first public release 0.1.0,** of [cryptobredda/hermes-opencode-free-acp](https://github.com/cryptobredda/hermes-opencode-free-acp) (MIT, upstream attribution kept in LICENSE). The upstream plugin was free-models-only; this bridge generalizes it: discovery returns the CLI's whole live catalog, thinking/reasoning effort is advertised to Hermes and forwarded to OpenCode's ACP `effort` (thought_level) option clamped to the variants the selected model advertises, and Desktop default selection works (Hermes-facing model ids encode `provider/model` as `provider__model`, because a slash id makes Hermes reassign an unknown plugin provider to the current aggregator and reject the model).
 
+## 0.4.3 notes
+
+Workspace seeding always overwrites the companion plugin, `opencode.json`, and the `.hermes-bridge-version` stamp when their content differs (identical re-seeds write nothing). The seeded plugin carries a version-stamp header. A pooled subprocess surviving a bridge update with an older version stamp (gateway plugin reload keeps the process and pool) is restarted and resumes the same OpenCode session before prompting, so a stale seeded plugin — e.g. the pre-0.4.2 context-hook plugin left in a durable workspace — can no longer keep running from memory or disk.
+
 ## 0.4.2 notes
 
 Companion plugin session context hook removed entirely: live bisect (2026-12-15) proved fetch/register + execute.before pass, while context-filter and context-reload variants trigger OpenCode free-tier refusal. Dynamic catalog changes now restart the ACP subprocess and resume the same OpenCode session with fresh plugin registration. Prompt diagnostics now carry real scope/session/incoming and exposed-catalog chars.
