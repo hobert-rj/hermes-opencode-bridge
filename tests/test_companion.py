@@ -1,0 +1,263 @@
+"""Companion plugin mode tests: parked native Hermes tools.
+
+Fake ACP simulates the companion executor by POSTing to the loopback
+endpoint from inside session/prompt and blocking for the result, so
+the full Hermes boundary is exercised: first call returns tool_calls
+while the ACP prompt stays parked, second call delivers the result
+and the same prompt/session finishes.  Flag-off envelope path and
+aux envelope fallback are tested alongside.
+"""
+import json
+import os
+from pathlib import Path
+import unittest
+import urllib.request
+
+from support import ROOT, client as acp
+import importlib
+import sys
+import tempfile
+companion = importlib.import_module(acp.__package__ + ".companion")
+TOOLS = [{"type": "function", "function": {
+    "name": "check_connection",
+    "parameters": {"type": "object",
+                   "properties": {"status": {"type": "string"}}}}}]
+
+
+class CompanionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = str(Path(self.tmp.name) / "fake.log")
+        self._saved_env = {k: os.environ.get(k) for k in
+                           ("FAKE_ACP_LOG", "XDG_DATA_HOME", "HERMES_HOME")}
+        os.environ["FAKE_ACP_LOG"] = self.log
+        os.environ["XDG_DATA_HOME"] = str(Path(self.tmp.name) / "data")
+        os.environ["HERMES_HOME"] = str(Path(self.tmp.name) / "profile")
+        acp._POOL.clear()
+
+    def tearDown(self):
+        for pooled in list(acp._POOL.values()):
+            for parked in (pooled.parked, pooled.candidate_parked,
+                           pooled.fork_parked):
+                if parked is not None:
+                    parked.abort("test teardown")
+            pooled.conn.close()
+            if pooled.candidate_conn:
+                pooled.candidate_conn.close(delete_session=True,
+                                            remove_workspace=False)
+        acp._POOL.clear()
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self.tmp.cleanup()
+
+    def client(self, scenario="normal"):
+        code = (f"import os, runpy, sys; os.environ['FAKE_ACP_LOG']={self.log!r}; "
+                f"sys.argv=['fake_acp.py',{scenario!r}]; "
+                f"runpy.run_path({str(ROOT / 'tests/fake_acp.py')!r}, run_name='__main__')")
+        return acp.OpenCodeBridgeClient(command=sys.executable, args=["-c", code])
+
+    def records(self):
+        if not Path(self.log).exists():
+            return []
+        return [json.loads(line) for line in Path(self.log).read_text().splitlines()]
+
+    def call(self, messages, scenario="companion-tool", scope="scope-1",
+             tools=TOOLS, stream=False, **kwargs):
+        return self.client(scenario).chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=messages, tools=tools, timeout=10, stream=stream,
+            hermes_cache_scope_id=scope, **kwargs)
+
+    def test_parked_tool_call_resumes_same_prompt(self):
+        m1 = [{"role": "user", "content": "check it"}]
+        r1 = self.call(m1)
+        message = r1.choices[0].message
+        self.assertEqual(r1.choices[0].finish_reason, "tool_calls")
+        self.assertEqual(len(message.tool_calls), 1)
+        call = message.tool_calls[0]
+        self.assertEqual(call.id, "companion-call-1")
+        self.assertEqual(call.function.name, "check_connection")
+        self.assertEqual(json.loads(call.function.arguments),
+                         {"status": "ok"})
+        self.assertEqual(message.reasoning_content, "checking")
+        # Prompt still parked: only one ACP prompt so far.
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("REMOTE TOOL PROTOCOL", prompts[0]["text"])
+        self.assertNotIn("check_connection", prompts[0]["text"])
+        m2 = m1 + [
+            {"role": "assistant", "content": message.content,
+             "tool_calls": [{"id": call.id, "type": "function",
+                             "function": {"name": call.function.name,
+                                          "arguments": call.function.arguments}}]},
+            {"role": "tool", "tool_call_id": call.id,
+             "content": "all good"}]
+        r2 = self.call(m2)
+        self.assertEqual(r2.choices[0].message.content,
+                         "COMPANION_RESULT:all good")
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len(prompts), 1)  # same prompt resumed
+        sessions = [r for r in self.records() if r["event"] == "session/new"]
+        self.assertEqual(len(sessions), 1)
+
+    def test_exact_retry_returns_same_call_no_duplicate_prompt(self):
+        m1 = [{"role": "user", "content": "check it"}]
+        r1 = self.call(m1)
+        r2 = self.call(m1)  # Hermes retry, answer lost
+        self.assertEqual(r2.choices[0].message.tool_calls[0].id,
+                         r1.choices[0].message.tool_calls[0].id)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len(prompts), 1)
+
+    def test_parallel_calls_batch_and_resume(self):
+        m1 = [{"role": "user", "content": "check both"}]
+        r1 = self.call(m1, scenario="companion-parallel")
+        calls = r1.choices[0].message.tool_calls
+        self.assertEqual({c.id for c in calls},
+                         {"parallel-1", "parallel-2"})
+        m2 = m1 + [{"role": "assistant", "content": "",
+                    "tool_calls": [
+                        {"id": c.id, "type": "function",
+                         "function": {"name": c.function.name,
+                                      "arguments": c.function.arguments}}
+                        for c in calls]}] + [
+            {"role": "tool", "tool_call_id": "parallel-1",
+             "content": "first"},
+            {"role": "tool", "tool_call_id": "parallel-2",
+             "content": "second"}]
+        r2 = self.call(m2, scenario="companion-parallel")
+        self.assertEqual(r2.choices[0].message.content,
+                         "PARALLEL:first|second")
+
+    def test_mismatch_aborts_parked_and_reseeds(self):
+        m1 = [{"role": "user", "content": "check it"}]
+        self.call(m1)
+        # User ignores tool result, sends unrelated divergent turn.
+        r = self.call([{"role": "user", "content": "different history"},
+                       {"role": "assistant", "content": "x"},
+                       {"role": "user", "content": "new ask"}],
+                      scenario="normal")
+        self.assertEqual(r.choices[0].message.content, "FAKE_ACP_OK")
+
+    def test_streaming_reasoning_and_tool_calls(self):
+        chunks = list(self.call(
+            [{"role": "user", "content": "check it"}], stream=True))
+        reasoning = "".join(
+            c.choices[0].delta.reasoning_content or "" for c in chunks)
+        self.assertEqual(reasoning, "checking")
+        final = chunks[-1]
+        self.assertEqual(final.choices[0].finish_reason, "tool_calls")
+        self.assertEqual(
+            final.choices[0].delta.tool_calls[0].function.name,
+            "check_connection")
+
+    def test_workspace_seeds_plugin_and_policy(self):
+        self.call([{"role": "user", "content": "hi"}], scenario="normal")
+        pooled = next(iter(acp._POOL.values()))
+        workspace = Path(pooled.conn.workspace)
+        plugin = workspace / ".opencode" / "plugin" / "hermes-bridge.ts"
+        self.assertTrue(plugin.is_file())
+        text = plugin.read_text()
+        self.assertIn("editor.remove(tool.id)", text)
+        self.assertIn('output: { type: "string" }', text)
+        self.assertIn("codemode: false", text)
+        config = json.loads((workspace / "opencode.json").read_text())
+        self.assertNotIn("plugins", config)  # auto-discovery loads it
+        self.assertEqual(config["policies"][-1]["resource"], "hermes_*:*")
+        self.assertEqual(config["policies"][-1]["effect"], "allow")
+        self.assertNotIn("permissions", config)
+
+    def test_flag_off_envelope_path(self):
+        saved = acp.COMPANION_MODE
+        acp.COMPANION_MODE = False
+        try:
+            r = self.call([{"role": "user", "content": "check it"}],
+                          scenario="tool")
+        finally:
+            acp.COMPANION_MODE = saved
+        self.assertEqual(
+            r.choices[0].message.tool_calls[0].function.name,
+            "check_connection")
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertIn("REMOTE TOOL PROTOCOL", prompts[0]["text"])
+        pooled = next(iter(acp._POOL.values()))
+        self.assertIsNone(pooled.conn.companion)
+
+    def test_aux_envelope_fallback_no_companion(self):
+        result = self.client("tool").chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=[{"role": "user", "content": "aux"}],
+            tools=TOOLS, timeout=10)
+        self.assertEqual(
+            result.choices[0].message.tool_calls[0].function.name,
+            "check_connection")
+        self.assertEqual(len(acp._POOL), 0)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertIn("REMOTE TOOL PROTOCOL", prompts[0]["text"])
+
+
+class CompanionServerTests(unittest.TestCase):
+    def setUp(self):
+        self.server = companion.CompanionServer()
+        self.server.set_tools(TOOLS, None, active_sid="ses-1")
+
+    def tearDown(self):
+        self.server.close()
+
+    def post(self, payload, token=None):
+        request = urllib.request.Request(
+            self.server.url + "/call",
+            data=json.dumps(payload).encode(),
+            headers={"Authorization": "Bearer " + (token or self.server.token),
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    def test_unauthorized_and_unoffered_and_foreign_refused(self):
+        base = {"sessionID": "ses-1", "callID": "c1",
+                "name": "hermes_check_connection", "input": {}}
+        self.assertEqual(self.post(base, token="wrong")[0], 401)
+        self.assertEqual(self.post({**base, "name": "hermes_shell"})[0], 403)
+        self.assertEqual(self.post({**base, "sessionID": "other"})[0], 403)
+        self.assertEqual(self.post({**base, "name": "shell"})[0], 400)
+
+    def test_deliver_once_duplicate_unknown(self):
+        import threading
+        result = {}
+        thread = threading.Thread(
+            target=lambda: result.update(status=self.post(
+                {"sessionID": "ses-1", "callID": "c1",
+                 "name": "hermes_check_connection",
+                 "input": {"status": "ok"}})[0]))
+        thread.start()
+        batch = self.server.wait_batch(
+            __import__("time").monotonic() + 5)
+        self.assertEqual([c.call_id for c in batch], ["c1"])
+        delivered, unknown = self.server.deliver({"c1": "done"})
+        self.assertEqual(delivered, ["c1"])
+        delivered, unknown = self.server.deliver({"c1": "again"})
+        self.assertEqual(delivered, [])
+        self.assertEqual(unknown, ["c1"])
+        thread.join(timeout=5)
+        self.assertEqual(result["status"], 200)
+
+    def test_exposed_tools_tool_choice(self):
+        self.assertEqual(len(companion.exposed_tools(TOOLS, "none")), 1)  # catalog kept, server refuses calls
+        forced = companion.exposed_tools(
+            TOOLS, {"type": "function",
+                    "function": {"name": "check_connection"}})
+        self.assertEqual(forced[0]["wire_name"],
+                         "hermes_check_connection")
+        self.assertEqual(companion.exposed_tools(
+            TOOLS, {"type": "function",
+                    "function": {"name": "missing"}}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

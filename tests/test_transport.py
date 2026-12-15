@@ -331,9 +331,12 @@ class StdioTests(unittest.TestCase):
         self.assertIn("I should check the workspace first", message.reasoning_content)
 
     def test_stream_shape_has_unknown_usage(self):
-        result = self.complete(self.use(), stream=True)
-        self.assertEqual(result[0].choices[0].delta.content, "FAKE_ACP_OK")
-        self.assertIsNone(result[0].usage)
+        result = list(self.complete(self.use(), stream=True))
+        contents = [c.choices[0].delta.content for c in result
+                    if c.choices[0].delta.content]
+        self.assertEqual("".join(contents), "FAKE_ACP_OK")
+        self.assertEqual(result[-1].choices[0].finish_reason, "stop")
+        self.assertIsNone(result[-1].usage)
 
     def test_unconfirmed_model_never_sends_prompt(self):
         with self.assertRaisesRegex(RuntimeError, "did not confirm"):

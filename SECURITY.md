@@ -7,7 +7,7 @@ This provider is an unofficial local integration, not a security sandbox or auth
 The intended boundaries are:
 
 - No direct credential-store access by plugin code, no arbitrary parent credential inheritance, and no client impersonation.
-- Native tool-call notifications are ignored, not executed; permission requests are cancelled and file/terminal operations refused, so a model attempting a native tool cannot run it and the request continues.
+- Companion mode removes native tools from the catalog and parks `hermes_*` calls on a per-connection loopback HTTP endpoint (127.0.0.1, ephemeral port, per-connection bearer token passed only through the OpenCode subprocess environment). Calls are validated against the offered tool set, active session, and tool_choice; each call id is delivered and answered at most once. Native tool-call notifications are ignored, not executed; permission requests are cancelled and file/terminal operations refused.
 - No automatic permission approvals or execution of model-supplied shell commands by the bridge.
 - No inference on an unconfirmed or unadvertised model: the exact requested model must be in the CLI's live catalog and confirmed selected before any prompt, with no silent fallback to another (e.g. paid) model. Paid models the user explicitly selects bill the user's own OpenCode/provider account.
 - No direct dispatch of OpenCode-native tool calls; remote tool calls must match Hermes's supplied tool inventory and choice.

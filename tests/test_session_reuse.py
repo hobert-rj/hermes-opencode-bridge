@@ -416,7 +416,13 @@ class AuditRegressionTests(unittest.TestCase):
         sessions = [r for r in self.records() if r["event"] == "session/new"]
         prompts = [r for r in self.records() if r["event"] == "prompt"]
         self.assertEqual(len(sessions), 1)  # no new session per tools change
-        self.assertIn("other_tool", prompts[1]["text"])  # schemas updated
+        # Companion mode: schemas live in native catalog, not delta
+        # text; catalog endpoint now offers other_tool only.
+        self.assertNotIn("other_tool", prompts[1]["text"])
+        pooled = next(iter(acp._POOL.values()))
+        self.assertEqual(
+            [t["name"] for t in pooled.conn.companion._tools],
+            ["other_tool"])
 
     def test_reap_never_closes_busy_session(self):
         self.call([{"role": "user", "content": "hi"}])
@@ -660,7 +666,11 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotIn("SYS", prompts[-1]["text"])  # delta, not full resend
         # Delta prompts are minimal: tool turn = result only, user turn =
         # message only, no protocol reminder burying the new message.
-        self.assertEqual(prompts[0]["text"].count("REMOTE TOOL PROTOCOL"), 1)
+        # Companion seed: short native-tool contract once, no
+        # envelope protocol / duplicated tool schemas in prompt.
+        self.assertEqual(prompts[0]["text"].count("hermes_* tools"), 1)
+        self.assertNotIn("REMOTE TOOL PROTOCOL", prompts[0]["text"])
+        self.assertNotIn("hermes_tool_call", prompts[0]["text"])
         self.assertEqual(prompts[1]["text"],
                          '{"role": "tool", "content": "result", "tool_call_id": "ws_inspect_1"}')
         self.assertEqual(prompts[-2]["text"], '{"role": "user", "content": "c"}')

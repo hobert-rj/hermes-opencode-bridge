@@ -257,10 +257,13 @@ profile.setup_reasoning_efforts = _reasoning_efforts
 profile.static_models = FALLBACK_MODELS
 profile.strict_client = True
 profile.login_args = ("auth", "login")
-# Output is buffered, not token-streamed; say so instead of inheriting a
-# streaming default. Structured-output response formats are not honoured
-# by the text transport, so auxiliary calls should omit them up front.
-profile.supports_streaming = False
+# Client implements the stream=True chunk contract (live reasoning,
+# companion-mode live content, heartbeat, terminal finish chunk).
+# Hermes currently hard-blocks main-turn streaming for acp:// base
+# URLs; the flag is still truthful for aux/progress paths.
+# Structured-output response formats are not honoured by the text
+# transport, so auxiliary calls should omit them up front.
+profile.supports_streaming = True
 profile.unsupported_response_formats = ("json_schema", "json_object")
 def _picker_catalog(force_refresh=False):
     try:

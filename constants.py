@@ -7,6 +7,13 @@ VERSION = "0.3.0"
 PROVIDER = "opencode-bridge"
 DISPLAY_NAME = "OpenCode Bridge (ACP)"
 BASE_URL = "acp://opencode-bridge"
+# Hardcoded mode switch (for now): True = companion plugin removes
+# native OpenCode tools and registers Hermes tools natively in pooled
+# conversations; False = previous ACP envelope protocol everywhere.
+# The envelope path is retained either way for aux/stateless/recovery
+# turns and as the flag-off pooled protocol.  ACP transport and the
+# acp:// base URL are unchanged in both modes.
+COMPANION_MODE = True
 # Hermes-facing model ids encode OpenCode's canonical provider/model with
 # "__" instead of "/": Hermes' main-model assignment treats an unknown
 # plugin provider plus a slash model id as an aggregator slug, reassigns it

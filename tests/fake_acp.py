@@ -5,7 +5,9 @@ import uuid
 import json
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 
 for stream in (sys.stdin, sys.stdout):
     if isinstance(stream, io.TextIOWrapper):
@@ -48,6 +50,19 @@ def config():
              ("low", "high", "max", "default"))]},
     ])
 
+
+def companion_call(call_id, name, arguments, session_id):
+    endpoint = os.environ["HERMES_BRIDGE_COMPANION_URL"]
+    token = os.environ["HERMES_BRIDGE_COMPANION_TOKEN"]
+    request = urllib.request.Request(
+        endpoint + "/call",
+        data=json.dumps({"sessionID": session_id, "callID": call_id,
+                         "name": "hermes_" + name,
+                         "input": arguments}).encode(),
+        headers={"Authorization": "Bearer " + token,
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read())["output"]
 
 for line in sys.stdin:
     request = json.loads(line)
@@ -120,7 +135,26 @@ for line in sys.stdin:
                     assert reply["result"]["outcome"]["outcome"] == "cancelled"
                 else:
                     assert reply["error"]["code"] == -32601
-        text = "FAKE_ACP_OK"
+        if SCENARIO == "companion-tool":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "checking"}}}})
+            output = companion_call(
+                "companion-call-1", "check_connection",
+                {"status": "ok"}, request["params"]["sessionId"])
+            text = "COMPANION_RESULT:" + output
+        elif SCENARIO == "companion-parallel":
+            outputs = {}
+            def run_call(call_id, status):
+                outputs[call_id] = companion_call(
+                    call_id, "check_connection", {"status": status},
+                    request["params"]["sessionId"])
+            threads = [threading.Thread(target=run_call, args=(cid, st))
+                       for cid, st in (("parallel-1", "one"),
+                                       ("parallel-2", "two"))]
+            for thread in threads: thread.start()
+            for thread in threads: thread.join()
+            text = "PARALLEL:" + outputs["parallel-1"] + "|" + outputs["parallel-2"]
+        else:
+            text = "FAKE_ACP_OK"
         if SCENARIO in ("effort", "no-effort", "unconfirmed-effort"):
             text = "FAKE_EFFORT:" + values["effort"]
         if SCENARIO == "descendant" and child is not None:

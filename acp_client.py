@@ -22,7 +22,8 @@ import time
 from types import SimpleNamespace
 import uuid
 
-from .constants import BASE_URL, DEFAULT_MODEL, EFFORT_PROBE_BUDGET_SECONDS, FALLBACK_MODELS, MAX_EFFORT_PROBES, REASONING_EFFORTS, VERSION, WORKSPACE, decode_model_id, encode_model_id, opencode_command
+from .constants import BASE_URL, COMPANION_MODE, DEFAULT_MODEL, EFFORT_PROBE_BUDGET_SECONDS, FALLBACK_MODELS, MAX_EFFORT_PROBES, REASONING_EFFORTS, VERSION, WORKSPACE, decode_model_id, encode_model_id, opencode_command
+from .companion import PLUGIN_TS, CompanionServer
 from .launcher import ProcessTree
 
 BRIDGE_MODE = "build"
@@ -151,6 +152,36 @@ class Record(SimpleNamespace):
                 return {key: dump(item) for key, item in value.items()}
             return value
         return dump(self)
+
+
+class _Outcome(tuple):
+    """(text, reasoning) plus native companion tool calls.
+
+    Tuple shape keeps every existing caller/test unpacking intact;
+    calls is empty for envelope/stateless turns and non-empty only
+    when the companion parked native Hermes tool calls.  parked is
+    the live _ParkedPrompt handle when the ACP prompt is still
+    blocked in the companion executor awaiting Hermes results."""
+    def __new__(cls, text, reasoning, calls=(), parked=None):
+        self = super().__new__(cls, (text, reasoning))
+        self.text, self.reasoning = text, reasoning
+        self.calls = list(calls)
+        self.parked = parked
+        return self
+
+
+class _StreamParts(list):
+    """Text/reasoning sink that also forwards each chunk live."""
+    def __init__(self, kind, sink):
+        super().__init__()
+        self._kind, self._sink = kind, sink
+    def append(self, item):
+        super().append(item)
+        if self._sink is not None and item:
+            try:
+                self._sink(self._kind, item)
+            except Exception:
+                pass
 
 
 def child_environment():
@@ -564,6 +595,36 @@ def render_delta(messages, tools=None, tool_choice=None):
     return "\n\n".join(parts)
 
 
+COMPANION_CONTRACT = (
+    "This conversation belongs to Hermes. The hermes_* tools are the "
+    "real Hermes tools: call them natively when needed; Hermes "
+    "approves and executes them and returns the result. Native "
+    "OpenCode tools are unavailable. Do not claim an action happened "
+    "before a real tool result exists. If no tool is needed, answer "
+    "normally."
+)
+
+
+def render_prompt_companion(messages, tool_choice=None):
+    """Seed prompt for companion sessions: transcript only.  Tool
+    schemas live in the native catalog, not duplicated as text, and
+    no JSON envelope format is imposed on the model."""
+    parts = [COMPANION_CONTRACT]
+    if tool_choice not in (None, "auto"):
+        parts.append("Tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
+    parts.append("Conversation transcript (one JSON object per message):")
+    parts.extend(_render_message(m) for m in messages or [])
+    return "\n\n".join(parts)
+
+
+def render_delta_companion(messages, tool_choice=None):
+    parts = []
+    if tool_choice not in (None, "auto"):
+        parts.append("Tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
+    parts.extend(_render_message(m) for m in messages or [])
+    return "\n\n".join(parts)
+
+
 _ENVELOPE_RE = re.compile(
     r"<hermes_tool_call>.*?</hermes_tool_call>", re.DOTALL)
 
@@ -882,7 +943,7 @@ class _Connection:
       landed, so it must never be retried on this connection.
     """
     def __init__(self, client, timeout_seconds, workspace=None, owned_workspace=False,
-                 resume_sid=None, delete_sids=()):
+                 resume_sid=None, delete_sids=(), companion=None):
         if client._cancelled.is_set():
             raise RuntimeError("OpenCode ACP request was cancelled")
         self.client = client
@@ -898,6 +959,7 @@ class _Connection:
         self.undeleted_sids = []
         self.delete_failed_sids = []
         self.pooled = False   # idle pooled conns survive client close
+        self.companion = companion
         self.busy = False
         self.dead = False
         self._closed = False
@@ -917,7 +979,11 @@ class _Connection:
         self.readers = []
         self.sequence = 0
         try:
-            self.owner = ProcessTree(client.command, client.args, cwd=self.workspace, env=child_environment())
+            env = child_environment()
+            if companion is not None:
+                env["HERMES_BRIDGE_COMPANION_URL"] = companion.url
+                env["HERMES_BRIDGE_COMPANION_TOKEN"] = companion.token
+            self.owner = ProcessTree(client.command, client.args, cwd=self.workspace, env=env)
         except OSError as exc:
             self._cleanup_workspace()
             raise RuntimeError(f"Could not launch/contain OpenCode ACP executable {client.command!r}; "
@@ -1285,6 +1351,10 @@ class _Connection:
             # process cannot answer. Pooled reap/eviction passes
             # delete_session=False: only the subprocess stops, the
             # session+workspace state stay resumable.
+            # Parked companion prompt holds the request lock blocked
+            # in executor: abort it first or delete waits behind it.
+            if getattr(self, "_parked_prompt", None) is not None:
+                attempt(lambda: self._parked_prompt.abort("connection closing"))
             try:
                 if delete_session and getattr(self, "sid", None) \
                         and not self.dead and self.proc.poll() is None:
@@ -1345,6 +1415,8 @@ class _Connection:
                 for stream, thread in streams:
                     if thread is None or not thread.is_alive():
                         attempt(stream.close)
+                if getattr(self, "companion", None) is not None:
+                    attempt(self.companion.close)
                 if remove_workspace:
                     attempt(self._cleanup_workspace)
                 def unregister():
@@ -1438,6 +1510,13 @@ class _Pooled:
         # targets again; recovery is a full candidate seed.
         self.uncertain = False
         self.candidate_uncertain = False
+        # Live companion prompt blocked in executor awaiting Hermes
+        # tool results (main / candidate / fork).  In-memory only:
+        # a restart cannot resume a blocked fiber, so state marks
+        # the binding uncertain while parked and recovery reseeds.
+        self.parked = None
+        self.candidate_parked = None
+        self.fork_parked = None
 
     def set_sent(self, incoming, answer):
         self.sent = list(incoming)
@@ -1466,6 +1545,7 @@ class _Pooled:
         self.candidate_state = None
         self.candidate_needs_configure = False
         self.candidate_uncertain = False
+        self.candidate_parked = None
 
 
 _STATE_FILE = "bridge-session.json"
@@ -1661,7 +1741,10 @@ _POOL_TEARDOWN = {}
 
 def _entry_busy(entry):
     return bool(getattr(entry, "busy", False)
-                or getattr(entry, "claims", 0))
+                or getattr(entry, "claims", 0)
+                or getattr(entry, "parked", None) is not None
+                or getattr(entry, "candidate_parked", None) is not None
+                or getattr(entry, "fork_parked", None) is not None)
 
 
 def _pop_entry_locked(key):
@@ -1845,6 +1928,135 @@ def _create_lock_abandon(key, lock, ticket):
     _create_lock_unref(key, lock)
 
 
+
+class _ParkedPrompt:
+    """One ACP session/prompt that may park in companion executors.
+
+    The prompt runs on its own thread because returning tool calls to
+    Hermes must not end the OpenCode prompt: the executor HTTP handler
+    stays blocked until the next Hermes request delivers the result,
+    then the same prompt continues to the next tool batch or final
+    answer.  wait_segment() returns one segment at a time (parked
+    batch or final), with only that segment's new text/reasoning."""
+
+    def __init__(self, client, conn, prompt, sid, tools, tool_choice):
+        self.client, self.conn, self.sid = client, conn, sid
+        self.server = conn.companion
+        self.tools, self.tool_choice = tools, tool_choice
+        self.done = threading.Event()
+        self.result = None
+        self.error = None
+        self.text_parts = _StreamParts(
+            "content", getattr(client, "_stream_sink", None))
+        self.reasoning_parts = _StreamParts(
+            "reasoning", getattr(client, "_stream_sink", None))
+        self._text_offset = 0
+        self._reasoning_offset = 0
+        self.returned_batches = []   # list[list[ParkedCall]]
+        self.sent_hashes = []
+        self.sent_roles = []
+        self.aborted = False
+        conn._parked_prompt = self
+        self.thread = threading.Thread(
+            target=self._run, args=(prompt,), daemon=True)
+        self.thread.start()
+
+    def _run(self, prompt):
+        try:
+            # Approval parking can outlive one Hermes turn timeout;
+            # segment waits govern active model work, this deadline
+            # only bounds the whole blocked prompt (12h, matching
+            # ACP-supplied tool execution limits).
+            self.result = self.conn.request(
+                "session/prompt",
+                {"sessionId": self.sid,
+                 "prompt": [{"type": "text", "text": prompt}]},
+                12 * 3600.0,
+                text_parts=self.text_parts,
+                reasoning_parts=self.reasoning_parts)
+        except BaseException as exc:  # noqa: BLE001 - segment raises it
+            self.error = exc
+        finally:
+            self.done.set()
+            if getattr(self.conn, "_parked_prompt", None) is self:
+                self.conn._parked_prompt = None
+
+    def _segment_text(self):
+        text = "".join(self.text_parts)
+        reasoning = "".join(self.reasoning_parts)
+        segment = (text[self._text_offset:],
+                   reasoning[self._reasoning_offset:])
+        self._text_offset = len(text)
+        self._reasoning_offset = len(reasoning)
+        return segment
+
+    @staticmethod
+    def _records(batch):
+        return [Record(
+            id=call.call_id, type="function", call_id=call.call_id,
+            response_item_id=None,
+            function=Record(
+                name=call.name,
+                arguments=json.dumps(call.arguments,
+                                     ensure_ascii=False)))
+            for call in batch]
+
+    def wait_segment(self, timeout_seconds):
+        deadline = time.monotonic() + effective_timeout(timeout_seconds)
+        while True:
+            if self.client._cancelled.is_set():
+                self.abort("cancelled")
+                raise RuntimeError("OpenCode ACP request was cancelled")
+            batch = self.server.wait_batch(
+                min(deadline, time.monotonic() + 0.1),
+                cancelled=self.client._cancelled)
+            if batch:
+                self.returned_batches.append(batch)
+                text, reasoning = self._segment_text()
+                _diag("companion-parked", None, None, None, self.sid,
+                      calls=len(batch))
+                return _Outcome(text, reasoning,
+                                calls=self._records(batch), parked=self)
+            if self.done.is_set():
+                # A batch may have parked in the same instant the
+                # prompt finished (executor error path): prefer the
+                # prompt result/error, parked calls are aborted.
+                if self.error is not None:
+                    self.server.abort("prompt failed")
+                    raise self.error
+                result = self.result or {}
+                self.conn.last_stop_reason = result.get("stopReason")
+                if getattr(self.conn, "client", None) is not None:
+                    self.conn.client._last_stop_reason = \
+                        self.conn.last_stop_reason
+                text, reasoning = self._segment_text()
+                if not text.strip() and not "".join(self.text_parts).strip():
+                    raise RuntimeError(
+                        "OpenCode returned no assistant text; "
+                        "not treating this as success")
+                return _Outcome(text, reasoning)
+            if time.monotonic() >= deadline:
+                self.abort("segment timeout")
+                self.conn.dead = True
+                raise TimeoutError(
+                    "OpenCode ACP timed out during session/prompt; "
+                    "connection marked dead")
+
+    def abort(self, reason):
+        if self.aborted:
+            return
+        self.aborted = True
+        self.server.abort(reason)
+        if not self.done.is_set() and not self.conn.dead:
+            try:
+                self.conn.send(
+                    {"jsonrpc": "2.0", "method": "session/cancel",
+                     "params": {"sessionId": self.sid}},
+                    deadline=time.monotonic() + 3)
+            except Exception:
+                self.conn.dead = True
+
+
 class OpenCodeBridgeClient:
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
@@ -1862,6 +2074,7 @@ class OpenCodeBridgeClient:
         self._connections = set()
         self._max_tokens = None
         self._last_stop_reason = None
+        self._stream_sink = None
 
     def cancel(self):
         self._cancelled.set()
@@ -1875,6 +2088,9 @@ class OpenCodeBridgeClient:
         # subprocess (that spawned a new visible conversation per
         # message, no gateway restart involved). A BUSY pooled prompt
         # still cancels; ownership transfers to the next client.
+        for conn in connections:
+            if getattr(conn, "companion", None) is not None and conn.busy:
+                conn.companion.abort("cancelled")
         pooled_owners = {conn.owner for conn in connections
                          if conn.pooled and not conn.busy}
         for owner in processes:
@@ -1899,7 +2115,7 @@ class OpenCodeBridgeClient:
             (scope or identity).encode()).hexdigest()[:16]
         return os.path.join(_bridge_data_home(), profile_hash, scope_hash)
 
-    def _make_workspace(self, identity):
+    def _make_workspace(self, identity, companion=False):
         """Durable workspace for one conversation/call, seeded with the
         bridge opencode.json (native-tool deny, no OpenCode compaction).
 
@@ -1920,8 +2136,41 @@ class OpenCodeBridgeClient:
         # and stateless identities carry a uuid, so reuse is safe.
         os.makedirs(path, mode=0o700, exist_ok=True)
         template = os.path.join(self.workspace, "opencode.json")
+        config = {}
         if os.path.isfile(template):
-            shutil.copyfile(template, os.path.join(path, "opencode.json"))
+            try:
+                with open(template, encoding="utf-8") as fh:
+                    config = json.load(fh)
+            except (OSError, ValueError):
+                config = {}
+        if companion:
+            # Pooled main/candidate/fork workspace: companion plugin
+            # removes native catalog, registers hermes_* tools.
+            # Policies deny everything except hermes_* (last match
+            # wins); never permissions deny *, which triggered the
+            # free-tier refusal by emptying the tool snapshot.
+            # No "plugins" config entry: a configured file path is
+            # inert in OpenCode; .opencode/plugin/*.ts auto-discovery
+            # loads the companion (proven live).  Endpoint/token come
+            # from the subprocess environment.
+            config.pop("plugins", None)
+            config["policies"] = [
+                {"action": "tool.use", "resource": "*", "effect": "deny"},
+                {"action": "tool.use", "resource": "hermes_*:*",
+                 "effect": "allow"},
+            ]
+            plugin_dir = os.path.join(path, ".opencode", "plugin")
+            os.makedirs(plugin_dir, mode=0o700, exist_ok=True)
+            plugin_path = os.path.join(plugin_dir, "hermes-bridge.ts")
+            tmp = plugin_path + f".tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(PLUGIN_TS)
+            os.replace(tmp, plugin_path)
+        else:
+            config.pop("plugins", None)
+        with open(os.path.join(path, "opencode.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(config, fh)
         return path
 
     def _connect(self, timeout_seconds, identity):
@@ -1932,7 +2181,8 @@ class OpenCodeBridgeClient:
             shutil.rmtree(workspace, ignore_errors=True)
             raise
 
-    def _connect_pooled(self, timeout_seconds, scope, incoming):
+    def _connect_pooled(self, timeout_seconds, scope, incoming,
+                        tools=None, tool_choice=None):
         """Connect for a pooled conversation, always resuming its
         persisted main ACP session when one exists — even if the
         incoming transcript diverged (compression/undo after restart).
@@ -1942,7 +2192,9 @@ class OpenCodeBridgeClient:
         only when no binding existed or resume failed (caller seeds a
         replacement and pending-deletes the unreachable old session
         only after the replacement proves itself)."""
-        workspace = self._make_workspace(os.environ.get("HERMES_HOME", "") + "|" + scope)
+        workspace = self._make_workspace(
+            os.environ.get("HERMES_HOME", "") + "|" + scope,
+            companion=COMPANION_MODE)
         state = _read_state(workspace)
         delete_sids = []
         expired_dirs = {}  # dir -> sids that must be confirmed deleted
@@ -1988,9 +2240,19 @@ class OpenCodeBridgeClient:
         # _Connection closes the half-open connection, and owned
         # cleanup would rmtree the workspace — destroying the
         # persisted binding a retry needs to resume.
-        conn = _Connection(self, timeout_seconds, workspace=workspace, owned_workspace=False,
-                           resume_sid=state["sessionId"] if state else None,
-                           delete_sids=delete_sids)
+        companion = CompanionServer() if COMPANION_MODE else None
+        if companion is not None:
+            companion.set_tools(tools, tool_choice)
+        try:
+            conn = _Connection(self, timeout_seconds, workspace=workspace, owned_workspace=False,
+                               resume_sid=state["sessionId"] if state else None,
+                               delete_sids=delete_sids, companion=companion)
+        except BaseException:
+            if companion is not None:
+                companion.close()
+            raise
+        if companion is not None:
+            companion.set_active_sid(conn.sid)
         conn.pooled = True
         for expired_dir, sids in expired_dirs.items():
             if set(sids) & set(conn.delete_failed_sids):
@@ -2140,16 +2402,64 @@ class OpenCodeBridgeClient:
                                    f"(Hermes reasoning effort {effort!r}); no prompt was sent")
         return variant
 
+    def _companion_connection(self, timeout_seconds, workspace,
+                              tools=None, tool_choice=None,
+                              resume_sid=None):
+        """Pooled-workspace connection with companion server when the
+        hardcoded COMPANION_MODE flag is on; plain ACP envelope
+        connection when off.  Same workspace/session either way."""
+        companion = CompanionServer() if COMPANION_MODE else None
+        if companion is not None:
+            companion.set_tools(tools, tool_choice)
+        try:
+            conn = _Connection(
+                self, timeout_seconds, workspace=workspace,
+                owned_workspace=False, resume_sid=resume_sid,
+                companion=companion)
+        except BaseException:
+            if companion is not None:
+                companion.close()
+            raise
+        conn.pooled = True
+        if companion is not None:
+            companion.set_active_sid(conn.sid)
+        return conn
+
     @staticmethod
-    def _prompt_on(conn, prompt, timeout_seconds, sid=None):
-        text, reasoning = [], []
+    def _seed_prompt(conn, messages, tools, tool_choice):
+        if getattr(conn, "companion", None) is not None:
+            return render_prompt_companion(messages, tool_choice)
+        return render_prompt(messages, tools, tool_choice)
+
+    @staticmethod
+    def _delta_prompt(conn, messages, tools, tool_choice,
+                      tools_changed=False):
+        if getattr(conn, "companion", None) is not None:
+            return render_delta_companion(messages, tool_choice)
+        return render_delta(
+            messages,
+            tools=tools if tools_changed else None,
+            tool_choice=tool_choice)
+
+    def _prompt_on(self, conn, prompt, timeout_seconds, sid=None,
+                   tools=None, tool_choice=None):
         # ACP session/prompt has no maxTokens parameter (verified in
         # OpenCode ACP source); the only honest lever is an explicit
         # output-limit instruction plus surfacing vendor stopReason.
         limit = getattr(getattr(conn, "client", None), "_max_tokens", None)
         if isinstance(limit, int) and limit > 0:
             prompt += f"\n\nOutput limit: keep your entire response within about {limit} tokens."
-        result = conn.request("session/prompt", {"sessionId": sid or conn.sid, "prompt": [{"type": "text", "text": prompt}]},
+        sid = sid or conn.sid
+        companion = getattr(conn, "companion", None)
+        if companion is not None:
+            companion.set_tools(tools, tool_choice, active_sid=sid)
+            parked = _ParkedPrompt(self, conn, prompt, sid,
+                                   tools, tool_choice)
+            return parked.wait_segment(timeout_seconds)
+        sink = getattr(self, "_stream_sink", None)
+        text = _StreamParts("content", sink)
+        reasoning = _StreamParts("reasoning", sink)
+        result = conn.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
                      timeout_seconds, text_parts=text, reasoning_parts=reasoning)
         conn.last_stop_reason = result.get("stopReason") if isinstance(result, dict) else None
         if getattr(conn, "client", None) is not None:
@@ -2157,7 +2467,7 @@ class OpenCodeBridgeClient:
         answer = "".join(text)
         if not answer.strip():
             raise RuntimeError("OpenCode returned no assistant text; not treating this as success")
-        return answer, "".join(reasoning)
+        return _Outcome(answer, "".join(reasoning))
 
     def _run_prompt(self, prompt, *, model, timeout_seconds, effort=None):
         canonical = decode_model_id(model)
@@ -2172,7 +2482,8 @@ class OpenCodeBridgeClient:
             conn.close()
 
     def _run_forked(self, pooled, delta, timeout_seconds, model=None, effort=None,
-                    force_configure=False, tools=None, tool_choice=None):
+                    force_configure=False, tools=None, tool_choice=None,
+                    incoming=None):
         """ACP session/fork from main: warm prefix/affinity, main intact.
         force_configure (main just resumed, live config unconfirmed)
         configures the fork even when state claims model/effort match;
@@ -2181,6 +2492,7 @@ class OpenCodeBridgeClient:
         main delta: the fork inherits main's seeded schemas, which are
         stale when the review toolset differs."""
         conn = pooled.conn
+        pooled.fork_parked = None
         forked = conn.request("session/fork", {"sessionId": conn.sid, "cwd": conn.workspace, "mcpServers": []}, timeout_seconds)
         fork_sid = forked.get("sessionId")
         if not fork_sid or fork_sid == conn.sid:
@@ -2189,18 +2501,24 @@ class OpenCodeBridgeClient:
             if model and (force_configure or decode_model_id(model) != pooled.model or effort != pooled.effort):
                 self._configure(conn, decode_model_id(model), effort, timeout_seconds, sid=fork_sid)
             try:
-                return self._prompt_on(
-                    conn, render_delta(
-                        delta,
-                        tools=tools if _hash_json(tools) != pooled.tools_hash else None,
-                        tool_choice=tool_choice),
-                    timeout_seconds, sid=fork_sid)
+                outcome = self._prompt_on(
+                    conn, self._delta_prompt(
+                        conn, delta, tools, tool_choice,
+                        tools_changed=_hash_json(tools) != pooled.tools_hash),
+                    timeout_seconds, sid=fork_sid,
+                    tools=tools, tool_choice=tool_choice)
             except BaseException as exc:
                 # Prompt may have landed/billed: caller must not run a
                 # second stateless prompt for the same Hermes turn.
                 raise _ForkPromptFailed(str(exc)) from exc
+            if outcome.parked is not None:
+                outcome.parked.sent_hashes = _message_hashes(incoming or [])
+                outcome.parked.sent_roles = _message_roles(incoming or [])
+                pooled.fork_parked = outcome.parked
+                return outcome
+            return outcome
         finally:
-            if not self._delete_sid_on(conn, fork_sid, timeout_seconds):
+            if pooled.fork_parked is None and not self._delete_sid_on(conn, fork_sid, timeout_seconds):
                 # No silent orphan: pending-delete, persisted, flushed
                 # on the next main proof.
                 self._pending_delete(pooled, fork_sid)
@@ -2353,18 +2671,18 @@ class OpenCodeBridgeClient:
             conn._config_unknown = False
         conn._prompt_failed = False
         try:
-            answer, reasoning = self._prompt_on(
-                conn, render_delta(system_update + delta,
-                                   tools=tools if tools_hash != current_tools_hash else None,
-                                   tool_choice=tool_choice),
-                timeout_seconds)
+            outcome = self._prompt_on(
+                conn, self._delta_prompt(
+                    conn, system_update + delta, tools, tool_choice,
+                    tools_changed=tools_hash != current_tools_hash),
+                timeout_seconds, tools=tools, tool_choice=tool_choice)
         except BaseException:
             # Prompt phase (not configure): the turn may already be
             # recorded in the session. Caller marks it uncertain so a
             # Hermes retry never re-sends the same delta.
             conn._prompt_failed = True
             raise
-        return answer, reasoning, tools_hash
+        return outcome, tools_hash
 
     def _seed_candidate(self, pooled, *, model, canonical_model, messages,
                         incoming, tools, tool_choice, timeout_seconds, effort):
@@ -2373,15 +2691,16 @@ class OpenCodeBridgeClient:
         intact until a later turn extends candidate (promote) or main
         (drop candidate). Old candidate, if any, is deleted only
         after the new candidate prompt succeeds."""
-        conn = _Connection(self, timeout_seconds,
-                           workspace=pooled.conn.workspace,
-                           owned_workspace=False)
-        conn.pooled = True
+        conn = self._companion_connection(
+            timeout_seconds, pooled.conn.workspace,
+            tools=tools, tool_choice=tool_choice)
         conn.busy = True
         try:
             self._configure(conn, canonical_model, effort, timeout_seconds)
-            answer, reasoning = self._prompt_on(
-                conn, render_prompt(messages, tools, tool_choice), timeout_seconds)
+            outcome = self._prompt_on(
+                conn, self._seed_prompt(conn, messages, tools, tool_choice),
+                timeout_seconds, tools=tools, tool_choice=tool_choice)
+            answer, reasoning = outcome
         except BaseException:
             if not conn.close(delete_session=True, remove_workspace=False):
                 self._pending_delete(pooled, conn.sid)
@@ -2392,6 +2711,11 @@ class OpenCodeBridgeClient:
         old_conn, old_state = pooled.candidate_conn, pooled.candidate_state
         pooled.set_candidate(conn, incoming, answer, canonical_model,
                              effort, _hash_json(tools))
+        pooled.candidate_parked = outcome.parked
+        if outcome.parked is not None:
+            outcome.parked.sent_hashes = _message_hashes(incoming)
+            outcome.parked.sent_roles = _message_roles(incoming)
+            pooled.candidate_uncertain = True
         retired = set()
         if old_conn is not None:
             self._adopt_conn(old_conn)  # creating client may be cancelled
@@ -2405,7 +2729,7 @@ class OpenCodeBridgeClient:
         self._persist_then_flush(pooled, timeout_seconds, only=retired)
         _diag("candidate", pooled.scope, pooled.hermes_session_id,
               len(incoming), conn.sid, main_hash=_short_hash(pooled.conn.sid))
-        return answer, reasoning
+        return outcome
 
     def _promote_candidate(self, pooled, *, delta, system_update,
                            canonical_model, effort, messages, incoming,
@@ -2437,11 +2761,10 @@ class OpenCodeBridgeClient:
         if conn is None:
             # Candidate persisted across restart/death: resume it now.
             state = pooled.candidate_state or {}
-            conn = _Connection(self, timeout_seconds,
-                               workspace=pooled.conn.workspace,
-                               owned_workspace=False,
-                               resume_sid=state.get("sessionId"))
-            conn.pooled = True
+            conn = self._companion_connection(
+                timeout_seconds, pooled.conn.workspace,
+                tools=tools, tool_choice=tool_choice,
+                resume_sid=state.get("sessionId"))
             if not conn.resumed:
                 # Candidate unreachable: seed a fresh candidate with
                 # the full current transcript; main still intact.
@@ -2466,7 +2789,7 @@ class OpenCodeBridgeClient:
         self._adopt_conn(conn)
         conn.busy = True
         try:
-            answer, reasoning, tools_hash = self._prompt_delta_on(
+            outcome, tools_hash = self._prompt_delta_on(
                 conn, pooled.candidate_model, pooled.candidate_effort,
                 pooled.candidate_tools_hash,
                 canonical_model=canonical_model, effort=effort,
@@ -2493,14 +2816,20 @@ class OpenCodeBridgeClient:
                 timeout_seconds=timeout_seconds, effort=effort)
         finally:
             conn.busy = False
+        answer, reasoning = outcome
         old_conn = pooled.conn
         pooled.conn = conn
         pooled.model, pooled.effort = canonical_model, effort
         pooled.tools_hash = tools_hash
         pooled.needs_configure = False
-        pooled.uncertain = False
+        pooled.uncertain = outcome.parked is not None
+        pooled.parked = outcome.parked
+        if outcome.parked is not None:
+            outcome.parked.sent_hashes = _message_hashes(incoming)
+            outcome.parked.sent_roles = _message_roles(incoming)
         pooled.set_sent(incoming, answer)
         pooled.clear_candidate()
+        pooled.candidate_parked = None
         pooled.pending_system = []
         self._adopt_conn(old_conn)
         self._pending_delete(pooled, old_conn.sid)
@@ -2511,7 +2840,7 @@ class OpenCodeBridgeClient:
         self._persist_then_flush(pooled, timeout_seconds)
         _diag("promote", pooled.scope, pooled.hermes_session_id,
               len(incoming), conn.sid, old_hash=_short_hash(old_conn.sid))
-        return answer, reasoning
+        return outcome
 
     def _replace_dead_locked(self, pooled, key, *, canonical_model,
                              messages, incoming, tools, tool_choice,
@@ -2522,15 +2851,16 @@ class OpenCodeBridgeClient:
         old_conn = pooled.conn
         # Durable workspace: never owned (see _connect_pooled) — an
         # init failure must not rmtree the persisted binding.
-        conn = _Connection(self, timeout_seconds,
-                           workspace=old_conn.workspace,
-                           owned_workspace=False)
-        conn.pooled = True
+        conn = self._companion_connection(
+            timeout_seconds, old_conn.workspace,
+            tools=tools, tool_choice=tool_choice)
         conn.busy = True
         try:
             self._configure(conn, canonical_model, effort, timeout_seconds)
-            answer, reasoning = self._prompt_on(
-                conn, render_prompt(messages, tools, tool_choice), timeout_seconds)
+            outcome = self._prompt_on(
+                conn, self._seed_prompt(conn, messages, tools, tool_choice),
+                timeout_seconds, tools=tools, tool_choice=tool_choice)
+            answer, reasoning = outcome
         except BaseException:
             if not conn.close(delete_session=True, remove_workspace=False):
                 self._pending_delete(pooled, conn.sid)
@@ -2542,7 +2872,11 @@ class OpenCodeBridgeClient:
         pooled.model, pooled.effort = canonical_model, effort
         pooled.tools_hash = _hash_json(tools)
         pooled.needs_configure = False
-        pooled.uncertain = False
+        pooled.uncertain = outcome.parked is not None
+        pooled.parked = outcome.parked
+        if outcome.parked is not None:
+            outcome.parked.sent_hashes = _message_hashes(incoming)
+            outcome.parked.sent_roles = _message_roles(incoming)
         pooled.set_sent(incoming, answer)
         pooled.pending_system = []
         self._pending_delete(pooled, old_conn.sid)
@@ -2550,7 +2884,79 @@ class OpenCodeBridgeClient:
         self._persist_then_flush(pooled, timeout_seconds)
         _diag("replace-dead", pooled.scope, pooled.hermes_session_id,
               len(incoming), conn.sid)
-        return answer, reasoning
+        return outcome
+
+
+    def _continue_parked(self, parked, *, messages, incoming, tools,
+                         tool_choice, timeout_seconds):
+        """Deliver Hermes tool results to a parked companion prompt.
+
+        Returns the next outcome segment, the same batch on exact
+        retry / missing results, or None on transcript mismatch
+        (caller aborts and reseeds; executed tools are never
+        re-executed because results live in the reseeded transcript).
+        """
+        if parked is None or parked.done.is_set():
+            return None
+        self._adopt_conn(parked.conn)
+        parked.client = self
+        sink = getattr(self, "_stream_sink", None)
+        parked.text_parts._sink = sink
+        parked.reasoning_parts._sink = sink
+        if parked.server is not None:
+            parked.server.set_tools(tools, tool_choice,
+                                    active_sid=parked.sid)
+        batch = parked.returned_batches[-1] if parked.returned_batches else []
+        if _message_hashes(incoming) == parked.sent_hashes:
+            return _Outcome("", "", calls=parked._records(batch),
+                            parked=parked)
+        extension = _prefix_extension_hashes(
+            parked.sent_hashes, parked.sent_roles, incoming)
+        if extension is None:
+            return None
+        rest = list(messages[extension[0]:])
+        results = {}
+        returned = {call.call_id: call for call in batch}
+        for row in rest:
+            role = row.get("role")
+            if role == "assistant":
+                for call in row.get("tool_calls") or []:
+                    function = call.get("function") or {}
+                    parked_call = returned.get(
+                        call.get("id") or call.get("call_id"))
+                    if parked_call is None:
+                        return None
+                    if function.get("name") != parked_call.name:
+                        return None
+                    try:
+                        arguments = _decode_arguments(
+                            function.get("arguments", "{}"))
+                    except ValueError:
+                        return None
+                    if arguments != parked_call.arguments:
+                        return None
+            elif role == "tool":
+                call_id = row.get("tool_call_id")
+                if call_id not in returned:
+                    return None
+                results[call_id] = render_content(row.get("content"))
+            else:
+                return None
+        if not results:
+            return _Outcome("", "", calls=parked._records(batch),
+                            parked=parked)
+        missing = [call for call in batch
+                   if call.call_id not in results and not call.answered]
+        delivered, unknown = parked.server.deliver(results)
+        if unknown:
+            return None
+        if missing:
+            return _Outcome("", "", calls=parked._records(missing),
+                            parked=parked)
+        outcome = parked.wait_segment(timeout_seconds)
+        parked.sent_hashes = _message_hashes(incoming)
+        parked.sent_roles = _message_roles(incoming)
+        return outcome
 
     def _run_pooled_locked(self, pooled, key, *, model, canonical_model,
                            messages, incoming, tools, tool_choice,
@@ -2562,6 +2968,94 @@ class OpenCodeBridgeClient:
         match (system may change, rides delta). Fork signature ->
         ACP fork. Divergence -> retained candidate seeded with the
         divergent transcript; promotion/drop on the next proof."""
+        # Parked companion continuation first: tool results resume
+        # the blocked prompt, never a new delta/seed.
+        for kind in ("fork", "main", "candidate"):
+            parked = {"fork": pooled.fork_parked,
+                      "main": pooled.parked,
+                      "candidate": pooled.candidate_parked}[kind]
+            if parked is None:
+                continue
+            outcome = self._continue_parked(
+                parked, messages=messages, incoming=incoming,
+                tools=tools, tool_choice=tool_choice,
+                timeout_seconds=timeout_seconds)
+            if outcome is None:
+                parked.abort("transcript mismatch")
+                if kind == "fork":
+                    pooled.fork_parked = None
+                    if not self._delete_sid_on(
+                            pooled.conn, parked.sid, timeout_seconds):
+                        self._pending_delete(pooled, parked.sid)
+                        _write_state(pooled)
+                    if pooled.conn.companion is not None:
+                        pooled.conn.companion.set_active_sid(pooled.conn.sid)
+                elif kind == "main":
+                    pooled.parked = None
+                    pooled.uncertain = True
+                    _write_state(pooled)
+                else:
+                    pooled.candidate_parked = None
+                    pooled.candidate_uncertain = True
+                    _write_state(pooled)
+                continue
+            answer, reasoning = outcome
+            if kind == "fork":
+                if outcome.parked is None:
+                    pooled.fork_parked = None
+                    if not self._delete_sid_on(
+                            pooled.conn, parked.sid, timeout_seconds):
+                        self._pending_delete(pooled, parked.sid)
+                        _write_state(pooled)
+                    if pooled.conn.companion is not None:
+                        pooled.conn.companion.set_active_sid(pooled.conn.sid)
+                _diag("fork-companion", pooled.scope,
+                      pooled.hermes_session_id, len(incoming), parked.sid)
+                return outcome
+            if kind == "candidate":
+                pooled.set_candidate(
+                    pooled.candidate_conn, incoming, answer,
+                    canonical_model, effort, _hash_json(tools))
+                pooled.candidate_parked = outcome.parked
+                pooled.candidate_uncertain = outcome.parked is not None
+                if outcome.parked is not None:
+                    _write_state(pooled)
+                    return outcome
+                # Final candidate answer after extension proof:
+                # promote by swapping, no extra prompt.
+                conn = pooled.candidate_conn
+                old_conn = pooled.conn
+                pooled.conn = conn
+                pooled.model, pooled.effort = canonical_model, effort
+                pooled.tools_hash = _hash_json(tools)
+                pooled.needs_configure = False
+                pooled.uncertain = False
+                pooled.parked = None
+                pooled.set_sent(incoming, answer)
+                pooled.clear_candidate()
+                pooled.candidate_parked = None
+                pooled.pending_system = []
+                self._adopt_conn(old_conn)
+                self._pending_delete(pooled, old_conn.sid)
+                old_conn.close(delete_session=False, remove_workspace=False)
+                self._persist_then_flush(pooled, timeout_seconds)
+                _diag("promote", pooled.scope, pooled.hermes_session_id,
+                      len(incoming), conn.sid)
+                return outcome
+            # main
+            pooled.model, pooled.effort = canonical_model, effort
+            pooled.tools_hash = _hash_json(tools)
+            pooled.needs_configure = False
+            pooled.parked = outcome.parked
+            pooled.uncertain = outcome.parked is not None
+            pooled.set_sent(incoming, answer)
+            pooled.pending_system = []
+            if outcome.parked is None:
+                self._drop_candidate(pooled, timeout_seconds)
+            self._persist_then_flush(pooled, timeout_seconds)
+            _diag("companion-continue", pooled.scope,
+                  pooled.hermes_session_id, len(incoming), pooled.conn.sid)
+            return outcome
         extension = None
         if not pooled.conn.dead and not pooled.uncertain:
             extension = _prefix_extension_hashes(
@@ -2572,14 +3066,15 @@ class OpenCodeBridgeClient:
             system_update = list(pooled.pending_system)
         if delta and _is_fork_request(delta):
             try:
-                answer, reasoning = self._run_forked(
+                outcome = self._run_forked(
                     pooled, system_update + delta,
                     timeout_seconds, model=model, effort=effort,
                     force_configure=pooled.needs_configure,
-                    tools=tools, tool_choice=tool_choice)
+                    tools=tools, tool_choice=tool_choice,
+                    incoming=incoming)
                 _diag("fork", pooled.scope, pooled.hermes_session_id,
                       len(incoming), pooled.conn.sid)
-                return answer, reasoning
+                return outcome
             except _ForkPromptFailed:
                 raise  # already prompted once; never double-prompt
             except RuntimeError:
@@ -2596,7 +3091,7 @@ class OpenCodeBridgeClient:
                     effort=effort)
         if delta:
             try:
-                answer, reasoning, tools_hash = self._prompt_delta_on(
+                outcome, tools_hash = self._prompt_delta_on(
                     pooled.conn, pooled.model, pooled.effort,
                     pooled.tools_hash, canonical_model=canonical_model,
                     effort=effort, delta=delta,
@@ -2618,10 +3113,15 @@ class OpenCodeBridgeClient:
                     messages=messages, incoming=incoming, tools=tools,
                     tool_choice=tool_choice,
                     timeout_seconds=timeout_seconds, effort=effort)
+            answer, reasoning = outcome
             pooled.model, pooled.effort = canonical_model, effort
             pooled.tools_hash = tools_hash
             pooled.needs_configure = False
-            pooled.uncertain = False
+            pooled.uncertain = outcome.parked is not None
+            pooled.parked = outcome.parked
+            if outcome.parked is not None:
+                outcome.parked.sent_hashes = _message_hashes(incoming)
+                outcome.parked.sent_roles = _message_roles(incoming)
             pooled.set_sent(incoming, answer)
             pooled.pending_system = []
             # Main proved itself: candidate drops to pending, binding
@@ -2633,7 +3133,7 @@ class OpenCodeBridgeClient:
             _diag("delta", pooled.scope, pooled.hermes_session_id,
                   len(incoming), pooled.conn.sid,
                   candidate_dropped=int(had_candidate))
-            return answer, reasoning
+            return outcome
         # Divergence / nothing new.
         mismatch = (_mismatch_detail(pooled.sent, incoming)
                     if pooled.sent else
@@ -2858,7 +3358,8 @@ class OpenCodeBridgeClient:
                                        self._cancelled)
                         try:
                             conn, state = self._connect_pooled(
-                                timeout_seconds, scope, incoming)
+                                timeout_seconds, scope, incoming,
+                                tools=tools, tool_choice=tool_choice)
                         except _ResumeTransient:
                             if not _is_fork_request(messages):
                                 raise
@@ -2939,9 +3440,12 @@ class OpenCodeBridgeClient:
                             try:
                                 self._configure(conn, canonical_model, effort,
                                                 timeout_seconds)
-                                answer, reasoning = self._prompt_on(
-                                    conn, render_prompt(messages, tools, tool_choice),
-                                    timeout_seconds)
+                                outcome = self._prompt_on(
+                                    conn, self._seed_prompt(
+                                        conn, messages, tools, tool_choice),
+                                    timeout_seconds,
+                                    tools=tools, tool_choice=tool_choice)
+                                answer, reasoning = outcome
                             except BaseException:
                                 conn.close(delete_session=True,
                                            remove_workspace=False)
@@ -2953,6 +3457,11 @@ class OpenCodeBridgeClient:
                             pooled.scope = scope
                             pooled.hermes_session_id = hermes_session_id
                             pooled.set_sent(incoming, answer)
+                            pooled.parked = outcome.parked
+                            pooled.uncertain = outcome.parked is not None
+                            if outcome.parked is not None:
+                                outcome.parked.sent_hashes = _message_hashes(incoming)
+                                outcome.parked.sent_roles = _message_roles(incoming)
                             if state and state.get("_resume_failed_sid"):
                                 self._pending_delete(
                                     pooled, state["_resume_failed_sid"])
@@ -2978,7 +3487,7 @@ class OpenCodeBridgeClient:
                                 insertion_victims = _pool_reap_locked(
                                     exclude=pooled)
                                 _POOL_COND.notify_all()
-                            seed_result = (answer, reasoning)
+                            seed_result = outcome
                     finally:
                         if reservation:
                             _pool_release_reservation(key)
@@ -3039,9 +3548,8 @@ class OpenCodeBridgeClient:
             pooled.lock.release()
             release_claim()
 
-    def _create_chat_completion(self, *, model=None, messages=None, tools=None, tool_choice=None,
-                                timeout=None, stream=False, **kwargs):
-        model = model or DEFAULT_MODEL
+    def _create_once(self, *, model, messages, tools, tool_choice,
+                     timeout, kwargs):
         limit = kwargs.get("max_tokens") or kwargs.get("max_completion_tokens")
         self._max_tokens = limit if isinstance(limit, int) and limit > 0 else None
         self._last_stop_reason = None
@@ -3049,37 +3557,140 @@ class OpenCodeBridgeClient:
         hermes_session_id = str(kwargs.get("hermes_session_id") or "")
         scope = _binding_scope(cache_scope_id, hermes_session_id)
         if scope:
-            text, reasoning = self._run_pooled(
+            outcome = self._run_pooled(
                 model=model, messages=messages, tools=tools, tool_choice=tool_choice,
                 timeout_seconds=effective_timeout(timeout),
                 effort=requested_effort(kwargs), scope=scope,
                 hermes_session_id=hermes_session_id)
         else:
-            # Aux/stateless: Hermes sends neither id, so relation to a
-            # main conversation is unknowable; never guess, never pool.
+            # Aux/stateless: envelope fallback, never pooled, never
+            # companion (no conversation identity to park against).
             _diag("aux-stateless", None, None, len(messages or []), None)
             prompt = render_prompt(messages, tools, tool_choice)
-            text, reasoning = self._run_prompt(prompt, model=model, timeout_seconds=effective_timeout(timeout),
-                                               effort=requested_effort(kwargs))
-        calls, content = parse_tool_calls(text, tools, tool_choice)
-        if calls and content:
-            # Contract says envelope-only; prose around it is planning/
-            # narration the model leaked as message text. Keep it out of
-            # assistant content (shown + replayed in history); preserve
-            # it as reasoning instead of dropping it.
-            reasoning = (reasoning + "\n" + content).strip() if reasoning else content
-            content = ""
+            outcome = self._run_prompt(
+                prompt, model=model,
+                timeout_seconds=effective_timeout(timeout),
+                effort=requested_effort(kwargs))
+        text, reasoning = outcome
+        native_calls = getattr(outcome, "calls", [])
+        if native_calls:
+            calls, content = list(native_calls), text
+        else:
+            calls, content = parse_tool_calls(text, tools, tool_choice)
+            if calls and content:
+                reasoning = (reasoning + "\n" + content).strip() if reasoning else content
+                content = ""
         message = Record(role="assistant", content=content, tool_calls=calls,
                          reasoning=reasoning or None, reasoning_content=reasoning or None, reasoning_details=None)
-        result = Record(id="acp_" + uuid.uuid4().hex, object="chat.completion", created=int(time.time()), model=model,
+        return Record(id="acp_" + uuid.uuid4().hex, object="chat.completion", created=int(time.time()), model=model,
                         choices=[Record(index=0, message=message, finish_reason="tool_calls" if calls else ("length" if self._last_stop_reason in ("max_tokens", "length") else "stop"))], usage=None)
+
+    def _create_chat_completion(self, *, model=None, messages=None, tools=None, tool_choice=None,
+                                timeout=None, stream=False, **kwargs):
+        model = model or DEFAULT_MODEL
         if not stream:
-            return result
-        deltas = [Record(index=index, id=call.id, type="function", function=call.function) for index, call in enumerate(calls)]
-        delta = Record(role="assistant", content=content or None, tool_calls=deltas or None,
-                       reasoning_content=reasoning or None, reasoning=reasoning or None)
-        return [Record(id=result.id, model=model, created=result.created, choices=[Record(index=0, delta=delta,
-                       finish_reason=result.choices[0].finish_reason)], usage=None)]
+            return self._create_once(
+                model=model, messages=messages, tools=tools,
+                tool_choice=tool_choice, timeout=timeout, kwargs=kwargs)
+        return self._stream_completion(
+            model=model, messages=messages, tools=tools,
+            tool_choice=tool_choice, timeout=timeout, kwargs=kwargs)
+
+    def _stream_completion(self, *, model, messages, tools, tool_choice,
+                           timeout, kwargs):
+        """Live chunk generator.  Reasoning streams immediately;
+        content streams live only in companion mode (native tools,
+        no envelope to leak), envelope content is withheld until
+        parsed.  Heartbeat empty chunks prove liveness."""
+        chunks = queue.Queue()
+        streamed = {"content": "", "reasoning": ""}
+        scope = _binding_scope(kwargs.get("hermes_cache_scope_id"),
+                               str(kwargs.get("hermes_session_id") or ""))
+        content_live = bool(scope and COMPANION_MODE)
+        result_box = {}
+
+        def sink(kind, fragment):
+            if kind == "content" and not content_live:
+                return
+            streamed[kind] += fragment
+            chunks.put((kind, fragment))
+
+        def worker():
+            self._stream_sink = sink
+            try:
+                result_box["result"] = self._create_once(
+                    model=model, messages=messages, tools=tools,
+                    tool_choice=tool_choice, timeout=timeout,
+                    kwargs=kwargs)
+            except BaseException as exc:  # noqa: BLE001
+                result_box["error"] = exc
+            finally:
+                self._stream_sink = None
+                chunks.put(None)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        chunk_id = "acp_" + uuid.uuid4().hex
+        created = int(time.time())
+
+        def make_chunk(delta, finish_reason=None):
+            return Record(
+                id=chunk_id, object="chat.completion.chunk",
+                created=created, model=model,
+                choices=[Record(index=0, delta=delta,
+                                finish_reason=finish_reason)],
+                usage=None)
+
+        try:
+            while True:
+                try:
+                    item = chunks.get(timeout=15.0)
+                except queue.Empty:
+                    if thread.is_alive():
+                        yield make_chunk(Record(
+                            role="assistant", content=None,
+                            tool_calls=None, reasoning_content=None,
+                            reasoning=None))
+                        continue
+                    item = None
+                if item is None:
+                    break
+                kind, fragment = item
+                yield make_chunk(Record(
+                    role="assistant",
+                    content=fragment if kind == "content" else None,
+                    tool_calls=None,
+                    reasoning_content=fragment if kind == "reasoning" else None,
+                    reasoning=fragment if kind == "reasoning" else None))
+            if "error" in result_box:
+                raise result_box["error"]
+            result = result_box["result"]
+            message = result.choices[0].message
+            content = message.content or ""
+            reasoning = message.reasoning_content or ""
+            # Only the unstreamed remainder rides the terminal chunk.
+            if content_live and content.startswith(streamed["content"]):
+                content = content[len(streamed["content"]):]
+            if reasoning.startswith(streamed["reasoning"]):
+                reasoning = reasoning[len(streamed["reasoning"]):]
+            deltas = [Record(index=index, id=call.id, type="function",
+                             function=call.function)
+                      for index, call in enumerate(message.tool_calls or [])]
+            yield Record(
+                id=result.id, object="chat.completion.chunk",
+                created=result.created, model=model,
+                choices=[Record(
+                    index=0,
+                    delta=Record(
+                        role="assistant", content=content or None,
+                        tool_calls=deltas or None,
+                        reasoning_content=reasoning or None,
+                        reasoning=reasoning or None),
+                    finish_reason=result.choices[0].finish_reason)],
+                usage=None)
+        except GeneratorExit:
+            self.cancel()
+            raise
 
 
 # Back-compat alias (pre-rename name).
