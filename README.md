@@ -26,9 +26,9 @@ The catalog-listed [oc-free-provider](https://github.com/anpicasso/hermes-oc-fre
 
 ## Requirements
 
-- Hermes **1.0.0 or later** (`requires_hermes: ">=1.0.0"` in `plugin.yaml`; tested on 1.0.3), with the documented external-process provider API.
+- Hermes **1.0.0 or later** (`requires_hermes: ">=1.0.0"` in `plugin.yaml`; tested on 1.0.3; maintainer machine runs Hermes 1.0.4), with the documented external-process provider API.
 - Python **3.11 or later** (normally the interpreter provided by Hermes).
-- A separately installed, working **OpenCode v2 CLI** with `opencode acp` and ACP session config options, authenticated by you (`opencode auth login`) for any paid providers you use. Fork testing used OpenCode 2.4.3/2.5.1 and Hermes 1.0.3 (maintainer) plus current Hermes source.
+- A separately installed, working **OpenCode v2 CLI** with `opencode acp` and ACP session config options, authenticated by you (`opencode auth login`) for any paid providers you use. Fork testing used OpenCode 2.4.3/2.5.1 and Hermes 1.0.3 tested, maintainer machine on Hermes 1.0.4, plus current Hermes source.
 - `plugins.isolation: in_process` (the Hermes default). The provider returns a live client and does not support isolated plugin-host execution.
 
 The plugin includes platform handling for **Linux, macOS and native Windows**. The plugin uses the same Python implementation on each platform; install a compatible OpenCode CLI for your OS/CPU. Windows under WSL is a Linux installation: install both Hermes and OpenCode inside WSL rather than mixing Linux Hermes with a Windows executable.
@@ -104,7 +104,7 @@ See [OpenCode's model/privacy notices](https://opencode.ai/v2/docs/console/model
 
 ## Tested with
 
-Hermes 1.0.3 (Ubuntu Desktop) and current Hermes source; OpenCode CLI
+Hermes 1.0.3 tested (Ubuntu Desktop; maintainer machine now Hermes 1.0.4) and current Hermes source; OpenCode CLI
 2.4.3 (maintainer) and 2.5.1 (sandbox). Paid-model paths are implemented
 and unit-tested with a fake ACP catalog but not yet verified against a
 paid OpenCode account — the maintainer has none; reports and fixes from
