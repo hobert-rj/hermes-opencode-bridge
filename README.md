@@ -8,7 +8,14 @@ This is an unofficial community integration, not an OpenCode or Nous Research pr
 
 ## Unreleased companion mode
 
-Hardcoded `COMPANION_MODE = True` in `constants.py` switches pooled conversations to a companion plugin inside OpenCode: native OpenCode tools are removed from the catalog and current Hermes tools are registered natively as `hermes_*` with real schemas; the executor parks each call on a loopback endpoint, Hermes approves/executes, and the result resumes the same ACP session/prompt. Catalog removal + free-tier acceptance were proven live on the maintainer machine (28 native tools -> `hermes_echo`, model called it, `echo:proof123`). Set the flag to `False` for the previous ACP envelope protocol everywhere; the envelope path is retained either way for aux/stateless/recovery turns. ACP transport and the `acp://` base URL are unchanged. `stream=True` yields live reasoning/content chunks in companion mode (envelope content withheld until parsed); note Hermes currently hard-blocks main-turn streaming for `acp://` base URLs, so live display depends on Hermes calling with `stream=True` (aux progress paths do).
+Tool protocol modes work side by side over the same ACP transport and `acp://` base URL. Default is **companion mode**: a companion plugin inside OpenCode removes native OpenCode tools from the catalog and registers current Hermes tools natively as `hermes_*` with real schemas; the executor parks each call on a loopback endpoint, Hermes approves/executes, and the result resumes the same ACP session/prompt. Catalog removal + free-tier acceptance were proven live on the maintainer machine (28 native tools -> `hermes_echo`, model called it, `echo:proof123`). To use the previous ACP envelope protocol for pooled conversations instead, set in the Hermes backend environment and restart the gateway:
+
+```sh
+HERMES_OPENCODE_BRIDGE_MODE=acp        # envelope protocol
+HERMES_OPENCODE_BRIDGE_MODE=companion  # default, native Hermes tools
+```
+
+Invalid values fail client creation with a clear error rather than silently guessing a protocol. The envelope path is retained either way for aux/stateless/recovery turns. `stream=True` yields live reasoning/content chunks in companion mode (envelope content withheld until parsed); note Hermes currently hard-blocks main-turn streaming for `acp://` base URLs (checked in Hermes source: `_should_stream` returns False for `acp://`/`acp+tcp://` before the provider `supports_streaming` opt-in), so live main-chat display depends on Hermes calling with `stream=True` (aux progress paths do). Changing the base-URL scheme was not done: existing saved defaults carry `acp://opencode-bridge`, and several Hermes paths key ACP behaviour on that scheme, so a scheme change would not reliably unlock streaming for existing installs and risks provider identity/default-save regressions.
 
 ## 0.3.0 notes
 

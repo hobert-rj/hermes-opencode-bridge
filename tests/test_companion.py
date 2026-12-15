@@ -171,18 +171,55 @@ class CompanionTests(unittest.TestCase):
         self.assertNotIn("permissions", config)
 
     def test_flag_off_envelope_path(self):
-        saved = acp.COMPANION_MODE
-        acp.COMPANION_MODE = False
+        os.environ["HERMES_OPENCODE_BRIDGE_MODE"] = "acp"
         try:
             r = self.call([{"role": "user", "content": "check it"}],
                           scenario="tool")
         finally:
-            acp.COMPANION_MODE = saved
+            os.environ.pop("HERMES_OPENCODE_BRIDGE_MODE", None)
         self.assertEqual(
             r.choices[0].message.tool_calls[0].function.name,
             "check_connection")
         prompts = [r for r in self.records() if r["event"] == "prompt"]
         self.assertIn("REMOTE TOOL PROTOCOL", prompts[0]["text"])
+        pooled = next(iter(acp._POOL.values()))
+        self.assertIsNone(pooled.conn.companion)
+        workspace = Path(pooled.conn.workspace)
+        self.assertFalse(
+            (workspace / ".opencode" / "plugin" / "hermes-bridge.ts").exists())
+
+    def test_mode_config_default_env_kwarg_invalid(self):
+        self.assertEqual(self.client().mode, "companion")
+        os.environ["HERMES_OPENCODE_BRIDGE_MODE"] = "envelope"
+        try:
+            self.assertEqual(self.client().mode, "acp")
+        finally:
+            os.environ.pop("HERMES_OPENCODE_BRIDGE_MODE", None)
+        code = "import sys; sys.argv=['fake_acp.py','normal']"
+        explicit = acp.OpenCodeBridgeClient(
+            command=sys.executable, args=["-c", code], mode="acp")
+        self.assertEqual(explicit.mode, "acp")
+        with self.assertRaises(ValueError):
+            acp.OpenCodeBridgeClient(
+                command=sys.executable, args=["-c", code], mode="bogus")
+
+    def test_mode_switch_same_scope_removes_plugin(self):
+        self.call([{"role": "user", "content": "hi"}], scenario="normal")
+        pooled = next(iter(acp._POOL.values()))
+        workspace = Path(pooled.conn.workspace)
+        plugin = workspace / ".opencode" / "plugin" / "hermes-bridge.ts"
+        self.assertTrue(plugin.is_file())
+        os.environ["HERMES_OPENCODE_BRIDGE_MODE"] = "acp"
+        try:
+            r = self.call(
+                [{"role": "user", "content": "hi"},
+                 {"role": "assistant", "content": "FAKE_ACP_OK"},
+                 {"role": "user", "content": "again"}],
+                scenario="normal")
+        finally:
+            os.environ.pop("HERMES_OPENCODE_BRIDGE_MODE", None)
+        self.assertEqual(r.choices[0].message.content, "FAKE_ACP_OK")
+        self.assertFalse(plugin.exists())
         pooled = next(iter(acp._POOL.values()))
         self.assertIsNone(pooled.conn.companion)
 

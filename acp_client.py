@@ -22,7 +22,7 @@ import time
 from types import SimpleNamespace
 import uuid
 
-from .constants import BASE_URL, COMPANION_MODE, DEFAULT_MODEL, EFFORT_PROBE_BUDGET_SECONDS, FALLBACK_MODELS, MAX_EFFORT_PROBES, REASONING_EFFORTS, VERSION, WORKSPACE, decode_model_id, encode_model_id, opencode_command
+from .constants import BASE_URL, COMPANION_MODE, resolve_mode, DEFAULT_MODEL, EFFORT_PROBE_BUDGET_SECONDS, FALLBACK_MODELS, MAX_EFFORT_PROBES, REASONING_EFFORTS, VERSION, WORKSPACE, decode_model_id, encode_model_id, opencode_command
 from .companion import PLUGIN_TS, CompanionServer
 from .launcher import ProcessTree
 
@@ -2062,6 +2062,15 @@ class OpenCodeBridgeClient:
     HERMES_SKIP_ASYNC_WRAP = True
 
     def __init__(self, *, command=None, args=None, acp_command=None, acp_args=None, **kwargs):
+        # Tool protocol mode: explicit kwarg (mode/companion_mode)
+        # wins, else HERMES_OPENCODE_BRIDGE_MODE env, else companion.
+        explicit = kwargs.pop("mode", None)
+        if explicit is None:
+            explicit = kwargs.pop("companion_mode", None)
+        else:
+            kwargs.pop("companion_mode", None)
+        self.mode = resolve_mode(explicit)
+        self.companion_mode = self.mode == "companion"
         self.command = acp_command or command or opencode_command()
         self.args = list(acp_args or args or ["acp"])
         self.workspace = str(WORKSPACE)
@@ -2168,6 +2177,15 @@ class OpenCodeBridgeClient:
             os.replace(tmp, plugin_path)
         else:
             config.pop("plugins", None)
+            # Mode switch companion -> acp on same pooled workspace:
+            # remove companion plugin file, else OpenCode auto-
+            # discovery loads it and native catalog disappears with
+            # no parked endpoint behind it.
+            try:
+                os.unlink(os.path.join(
+                    path, ".opencode", "plugin", "hermes-bridge.ts"))
+            except OSError:
+                pass
         with open(os.path.join(path, "opencode.json"), "w",
                   encoding="utf-8") as fh:
             json.dump(config, fh)
@@ -2194,7 +2212,7 @@ class OpenCodeBridgeClient:
         only after the replacement proves itself)."""
         workspace = self._make_workspace(
             os.environ.get("HERMES_HOME", "") + "|" + scope,
-            companion=COMPANION_MODE)
+            companion=self.companion_mode)
         state = _read_state(workspace)
         delete_sids = []
         expired_dirs = {}  # dir -> sids that must be confirmed deleted
@@ -2240,7 +2258,7 @@ class OpenCodeBridgeClient:
         # _Connection closes the half-open connection, and owned
         # cleanup would rmtree the workspace — destroying the
         # persisted binding a retry needs to resume.
-        companion = CompanionServer() if COMPANION_MODE else None
+        companion = CompanionServer() if self.companion_mode else None
         if companion is not None:
             companion.set_tools(tools, tool_choice)
         try:
@@ -2405,10 +2423,10 @@ class OpenCodeBridgeClient:
     def _companion_connection(self, timeout_seconds, workspace,
                               tools=None, tool_choice=None,
                               resume_sid=None):
-        """Pooled-workspace connection with companion server when the
-        hardcoded COMPANION_MODE flag is on; plain ACP envelope
-        connection when off.  Same workspace/session either way."""
-        companion = CompanionServer() if COMPANION_MODE else None
+        """Pooled-workspace connection with companion server in
+        companion mode; plain ACP envelope connection in acp mode.
+        Same workspace/session either way."""
+        companion = CompanionServer() if self.companion_mode else None
         if companion is not None:
             companion.set_tools(tools, tool_choice)
         try:
@@ -3289,7 +3307,12 @@ class OpenCodeBridgeClient:
         def dead_entry_locked(entry):
             return (entry is not None and not _entry_busy(entry)
                     and (entry.conn.dead
-                         or entry.conn.proc.poll() is not None))
+                         or entry.conn.proc.poll() is not None
+                         # Config mode switch: idle pooled connection
+                         # built for other protocol; close subprocess
+                         # only, creation resumes same session.
+                         or (getattr(entry.conn, "companion", None) is not None)
+                         != self.companion_mode))
 
         with _POOL_LOCK:
             victims = _pool_reap_locked()
@@ -3606,7 +3629,7 @@ class OpenCodeBridgeClient:
         streamed = {"content": "", "reasoning": ""}
         scope = _binding_scope(kwargs.get("hermes_cache_scope_id"),
                                str(kwargs.get("hermes_session_id") or ""))
-        content_live = bool(scope and COMPANION_MODE)
+        content_live = bool(scope and self.companion_mode)
         result_box = {}
 
         def sink(kind, fragment):

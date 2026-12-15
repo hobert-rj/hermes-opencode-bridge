@@ -7,13 +7,41 @@ VERSION = "0.3.0"
 PROVIDER = "opencode-bridge"
 DISPLAY_NAME = "OpenCode Bridge (ACP)"
 BASE_URL = "acp://opencode-bridge"
-# Hardcoded mode switch (for now): True = companion plugin removes
+# Tool protocol modes, side by side over the same ACP transport and
+# acp:// base URL. Default "companion": companion plugin removes
 # native OpenCode tools and registers Hermes tools natively in pooled
-# conversations; False = previous ACP envelope protocol everywhere.
-# The envelope path is retained either way for aux/stateless/recovery
-# turns and as the flag-off pooled protocol.  ACP transport and the
-# acp:// base URL are unchanged in both modes.
-COMPANION_MODE = True
+# conversations. "acp" (alias "envelope"): previous ACP envelope
+# protocol for pooled conversations. Envelope is retained either way
+# for aux/stateless/recovery turns. Configure in the Hermes backend
+# environment (restart gateway after changing):
+#   HERMES_OPENCODE_BRIDGE_MODE=companion   # default
+#   HERMES_OPENCODE_BRIDGE_MODE=acp
+MODE_ENV_VAR = "HERMES_OPENCODE_BRIDGE_MODE"
+DEFAULT_MODE = "companion"
+COMPANION_MODE = True  # back-compat default; runtime mode is per-client
+
+
+def resolve_mode(value=None, environ=None):
+    """Canonical mode name: "companion" (default) or "acp".
+    Explicit value wins, else MODE_ENV_VAR from environ/os.environ.
+    Invalid values raise ValueError: silently guessing a tool
+    protocol would reintroduce native-tool confusion or envelope
+    malformation without the operator knowing."""
+    import os
+    raw = value
+    if raw is None:
+        raw = (environ if environ is not None else os.environ).get(MODE_ENV_VAR)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_MODE
+    if isinstance(raw, bool):
+        return "companion" if raw else "acp"
+    mode = str(raw).strip().lower().replace("-", "_")
+    if mode in ("companion", "plugin", "native"):
+        return "companion"
+    if mode in ("acp", "envelope", "legacy", "off", "false", "0"):
+        return "acp"
+    raise ValueError(
+        f"Invalid {MODE_ENV_VAR}={raw!r}: expected 'companion' or 'acp'")
 # Hermes-facing model ids encode OpenCode's canonical provider/model with
 # "__" instead of "/": Hermes' main-model assignment treats an unknown
 # plugin provider plus a slash model id as an aggregator slug, reassigns it
