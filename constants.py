@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .launcher import resolve_opencode
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 PROVIDER = "opencode-bridge"
 DISPLAY_NAME = "OpenCode Bridge (ACP)"
 BASE_URL = "acp://opencode-bridge"
@@ -28,13 +28,13 @@ FALLBACK_MODELS = (
 )
 # Back-compat alias for older imports.
 FREE_MODELS = FALLBACK_MODELS
-# Fallback thinking levels per model, from the effort variants each model
-# advertised over ACP on OpenCode 2.5.1 (2026-12-14), plus "none" where a
-# weakest variant exists. Runtime discovery replaces these with the live
+# Fallback thinking levels per model: exact effort variants each model
+# advertised over ACP on OpenCode 2.5.1 (2026-12-14). No synthetic
+# "none"; thinking-off is Hermes' toggle, clamped to weakest at prompt. Runtime discovery replaces these with the live
 # variants; at prompt time the client re-reads the live option and clamps,
 # so a catalog change can never make it send an unsupported variant.
 MODEL_REASONING_EFFORTS = {
-    "opencode__deepseek-v4.1-flash-free": ("none", "low", "high", "max"),
+    "opencode__deepseek-v4.1-flash-free": ("low", "high", "max"),
     "opencode__nemotron-3.5-super-vl-free": ("none", "minimal", "low", "medium", "high", "xhigh"),
     "opencode__mimo-v2.6-flash-free": (),
     "opencode__nemotron-3.5-lightning-free": (),

@@ -180,9 +180,9 @@ class ProtocolTests(unittest.TestCase):
     def test_live_discovery_reads_models_and_efforts(self):
         item = fake()
         models, efforts, labels = item.list_models_with_efforts()
-        self.assertEqual(models, [constants.DEFAULT_MODEL, "openai__paid-test-only"])
+        self.assertEqual(models, [constants.DEFAULT_MODEL, "opencode__nemotron-3.5-super-vl-free", "openai__paid-test-only"])
         self.assertEqual(efforts[constants.DEFAULT_MODEL],
-                         ("none", "low", "high", "max"))
+                         ("low", "high", "max"))
         item.close()
 
     def test_transport_build_is_not_a_bootstrap_variable(self):
@@ -228,7 +228,7 @@ class StdioTests(unittest.TestCase):
 
     def test_model_discovery_includes_paid_models_encoded(self):
         models = self.use().list_models(timeout_seconds=5)
-        self.assertEqual(models, [constants.DEFAULT_MODEL, "openai__paid-test-only"])
+        self.assertEqual(models, [constants.DEFAULT_MODEL, "opencode__nemotron-3.5-super-vl-free", "openai__paid-test-only"])
         self.assertTrue(all("/" not in m for m in models))
 
     def test_real_stdio_remote_tool_parsing(self):

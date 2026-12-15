@@ -1,6 +1,7 @@
 """OpenCode Bridge (ACP), using only Hermes's documented provider interface."""
 import os
 import shutil
+import threading
 import time
 
 from providers import register_provider
@@ -16,6 +17,7 @@ from .constants import BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WINDOW, DEFAULT_MOD
 # falls back to the constants snapshot before the first live probe.
 _LIVE = {"models": None, "efforts": {}, "labels": {}, "contexts": {}, "at": 0.0}
 _LIVE_TTL = 600.0
+_REFRESH_LOCK = threading.Lock()
 
 
 def _reasoning_efforts(model):
@@ -38,8 +40,19 @@ class OpenCodeBridgeProfile(ProviderProfile):
             client_kwargs["args"] = ["acp"]
         return OpenCodeBridgeClient(**client_kwargs)
 
-    def _refresh_live(self, timeout=30.0):
-        """Read models + effort variants from the OpenCode CLI now."""
+    def _refresh_live(self, timeout=30.0, force=False):
+        """Read models + effort variants from the OpenCode CLI now.
+        Cached for _LIVE_TTL: every refresh spawns a discovery ACP
+        session (visible in OpenCode GUI until deleted on close), so
+        picker/probe/fetch must not respawn it per call."""
+        if not force and _LIVE["models"] and time.monotonic() - _LIVE["at"] <= _LIVE_TTL:
+            return _LIVE["models"]
+        with _REFRESH_LOCK:
+            if not force and _LIVE["models"] and time.monotonic() - _LIVE["at"] <= _LIVE_TTL:
+                return _LIVE["models"]
+            return self._refresh_live_locked(timeout)
+
+    def _refresh_live_locked(self, timeout=30.0):
         client = self.create_client()
         try:
             models, efforts, labels = client.list_models_with_efforts(timeout_seconds=timeout)
@@ -57,11 +70,19 @@ class OpenCodeBridgeProfile(ProviderProfile):
             # variants differ), conservative fallback only when unknown;
             # reasoning only where effort variants exist; text-only.
             for model in models:
+                # Unprobed models (probe cap) are absent from efforts:
+                # keep fallback/previous declaration instead of
+                # overwriting reasoning=False / fallback context.
+                previous = self.model_capabilities.get(model) or {}
+                declared = (efforts[model] if model in efforts
+                            else MODEL_REASONING_EFFORTS.get(model)
+                            or tuple(previous.get("reasoning_efforts") or ()))
                 self.model_capabilities[model] = {
-                    "context_window": contexts.get(model, FALLBACK_CONTEXT_WINDOW),
+                    "context_window": contexts.get(model) or previous.get("context_window") or FALLBACK_CONTEXT_WINDOW,
                     "supports_tools": True,
                     "supports_vision": False,
-                    "supports_reasoning": bool(efforts.get(model)),
+                    "supports_reasoning": bool(declared),
+                    "reasoning_efforts": list(declared),
                 }
         return models
 
@@ -91,7 +112,10 @@ class OpenCodeBridgeProfile(ProviderProfile):
                 note += "; thinking: " + "/".join(efforts)
             rows.append({"id": model,
                          "label": _LIVE["labels"].get(model) or model,
-                         "note": note})
+                         "note": note,
+                         "reasoning_efforts": list(efforts),
+                         "capabilities": {"reasoning": bool(efforts),
+                                          "reasoning_efforts": list(efforts)}})
         return rows
 
     def setup_status(self, **kwargs):
@@ -211,6 +235,7 @@ profile = OpenCodeBridgeProfile(
         # True only where OpenCode advertises effort variants; upstream said
         # False for all, which hid the thinking picker entirely.
         "supports_reasoning": bool(MODEL_REASONING_EFFORTS.get(model)),
+        "reasoning_efforts": list(MODEL_REASONING_EFFORTS.get(model) or ()),
     } for model in FALLBACK_MODELS},
 )
 # Fields newer Hermes added after this plugin's first release. Assigned
@@ -225,7 +250,7 @@ profile.login_args = ("auth", "login")
 # by the text transport, so auxiliary calls should omit them up front.
 profile.supports_streaming = False
 profile.unsupported_response_formats = ("json_schema", "json_object")
-profile.picker_catalog = lambda force_refresh=False: profile.fetch_models()
+profile.picker_catalog = lambda force_refresh=False: profile._refresh_live(force=force_refresh)
 profile.account_status = lambda: {
     "logged_in": profile.setup_status()["available"],
     "source": "OpenCode CLI",

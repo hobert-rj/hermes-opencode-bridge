@@ -271,12 +271,17 @@ def _hash_json(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
-def render_delta(messages):
-    """Delta prompt for a reused ACP session: contract/tools/transcript
-    already live in the session; only new messages travel."""
+def render_delta(messages, tools=None, tool_choice=None):
+    """Delta prompt for a reused ACP session: contract/transcript already
+    live in the session; only new messages travel. Updated tool schemas
+    travel only when they changed; tool_choice is per-call."""
     parts = ["Continue the same Hermes conversation. Remote tool protocol unchanged: "
              "emit <hermes_tool_call> envelope as final TEXT to request a Hermes tool; "
              "native OpenCode tools stay blocked."]
+    if tools is not None:
+        parts.append("Updated remote Hermes tools (OpenAI function schemas):\n" + json.dumps(tools, ensure_ascii=False))
+    if tool_choice is not None:
+        parts.append("Remote tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
     for message in messages or []:
         role = str(message.get("role", "context"))
         label = role.capitalize()
@@ -500,8 +505,10 @@ def _is_fork_request(messages):
 
 
 class _Pooled:
-    def __init__(self, conn, model, effort):
+    def __init__(self, conn, model, effort, tools_hash=""):
         self.conn, self.model, self.effort = conn, model, effort
+        self.tools_hash = tools_hash
+        self.busy = False
         self.lock = threading.Lock()
         self.sent = []          # canonical messages already in session
         self.last_answer = ""
@@ -522,12 +529,29 @@ _POOL_IDLE_SECONDS = 1800.0
 
 
 def _pool_reap_locked(now=None):
+    # Never close a session mid-prompt/fork: busy entries are skipped
+    # even when idle-expired or over capacity (last_used is set at
+    # prompt start, so a long prompt must not look idle).
     now = now or time.monotonic()
-    for key in [k for k, v in _POOL.items() if now - v.last_used > _POOL_IDLE_SECONDS]:
+    for key in [k for k, v in _POOL.items()
+                if not v.busy and now - v.last_used > _POOL_IDLE_SECONDS]:
         _POOL.pop(key).conn.close()
     while len(_POOL) > _POOL_MAX:
-        oldest = min(_POOL, key=lambda k: _POOL[k].last_used)
+        idle = [k for k, v in _POOL.items() if not v.busy]
+        if not idle:
+            break
+        oldest = min(idle, key=lambda k: _POOL[k].last_used)
         _POOL.pop(oldest).conn.close()
+
+
+# Per-key creation locks: concurrent first calls for one conversation
+# must not both spawn sessions/workspaces (sibling suffix dirs).
+_CREATE_LOCKS = {}
+
+
+def _create_lock(key):
+    with _POOL_LOCK:
+        return _CREATE_LOCKS.setdefault(key, threading.Lock())
 
 
 class OpenCodeBridgeClient:
@@ -573,13 +597,11 @@ class OpenCodeBridgeClient:
         parent = os.path.join(_bridge_data_home(), profile_hash)
         os.makedirs(parent, exist_ok=True)
         path = os.path.join(parent, scope_hash)
-        try:
-            os.mkdir(path, 0o700)
-        except FileExistsError:
-            # Concurrent same-scope connection or crash leftover: never
-            # share/delete another connection's cwd; claim a sibling.
-            path = os.path.join(parent, f"{scope_hash}-{uuid.uuid4().hex[:8]}")
-            os.mkdir(path, 0o700)
+        # Deterministic path, reused if a crash left it behind: sibling
+        # suffix dirs accumulated as visible duplicate projects. Same-
+        # scope concurrency is serialized by the pool/creation locks,
+        # and stateless identities carry a uuid, so reuse is safe.
+        os.makedirs(path, mode=0o700, exist_ok=True)
         template = os.path.join(self.workspace, "opencode.json")
         if os.path.isfile(template):
             shutil.copyfile(template, os.path.join(path, "opencode.json"))
@@ -682,12 +704,16 @@ class OpenCodeBridgeClient:
                     continue
                 option = effort_option(result)
                 variants = tuple(v for v in options(option) if v != "default") if option else ()
-                efforts[model] = (("none",) + variants) if variants and "none" not in variants else variants
+                # Exact advertised variants only; no synthetic "none"
+                # (thinking-off is Hermes' own toggle, clamped at prompt).
+                efforts[model] = variants
             return models, efforts, labels
 
-    def _configure(self, conn, model, effort, timeout_seconds):
-        """Confirm mode+exact model+effort on a session before any prompt."""
-        session, sid = conn.session, conn.sid
+    def _configure(self, conn, model, effort, timeout_seconds, sid=None):
+        """Confirm mode+exact model+effort on a session before any prompt.
+        Works on the pooled session itself (model/effort switch in place
+        via set_config_option) or on a fork sid."""
+        session, sid = conn.session, sid or conn.sid
         mode = config_option(session, "mode", BRIDGE_MODE)
         chosen = config_option(session, "model", model)
         confirmed = session
@@ -731,7 +757,7 @@ class OpenCodeBridgeClient:
         finally:
             conn.close()
 
-    def _run_forked(self, pooled, delta, timeout_seconds):
+    def _run_forked(self, pooled, delta, timeout_seconds, model=None, effort=None):
         """ACP session/fork from main: warm prefix/affinity, main intact."""
         conn = pooled.conn
         forked = conn.request("session/fork", {"sessionId": conn.sid, "cwd": conn.workspace, "mcpServers": []}, timeout_seconds)
@@ -739,6 +765,8 @@ class OpenCodeBridgeClient:
         if not fork_sid:
             raise RuntimeError("OpenCode ACP fork returned no session ID")
         try:
+            if model and (decode_model_id(model) != pooled.model or effort != pooled.effort):
+                self._configure(conn, decode_model_id(model), effort, timeout_seconds, sid=fork_sid)
             return self._prompt_on(conn, render_delta(delta), timeout_seconds, sid=fork_sid)
         finally:
             for method in ("session/close", "session/delete"):
@@ -747,87 +775,112 @@ class OpenCodeBridgeClient:
                 except Exception:
                     pass
 
+    def _run_pooled_locked(self, pooled, key, *, model, canonical_model,
+                           messages, incoming, tools, tool_choice,
+                           timeout_seconds, effort):
+        """Pooled session body; caller holds pooled.lock, busy=True."""
+        delta = None
+        if (not pooled.conn.dead and len(incoming) > len(pooled.sent)
+                and incoming[:len(pooled.sent)] == pooled.sent):
+            rest = list(messages[len(pooled.sent):])
+            if rest and rest[0].get("role") == "assistant":
+                said = render_content(rest[0].get("content")).strip()
+                if said and pooled.last_answer.strip() and said not in pooled.last_answer and pooled.last_answer.strip() not in said:
+                    rest = None  # divergent fork
+                else:
+                    rest = rest[1:]
+            delta = rest
+        if delta and _is_fork_request(delta):
+            try:
+                return self._run_forked(pooled, delta, timeout_seconds, model=model, effort=effort)
+            except RuntimeError:
+                if pooled.conn.dead:
+                    raise
+                # Fork unavailable: stateless full resend, never main.
+                return self._run_prompt(render_prompt(messages, tools, tool_choice),
+                                        model=model, timeout_seconds=timeout_seconds, effort=effort)
+        if delta:
+            tools_hash = _hash_json(tools)
+            try:
+                if canonical_model != pooled.model or effort != pooled.effort:
+                    self._configure(pooled.conn, canonical_model, effort, timeout_seconds)
+                    pooled.model, pooled.effort = canonical_model, effort
+                answer, reasoning = self._prompt_on(
+                    pooled.conn,
+                    render_delta(delta,
+                                 tools=tools if tools_hash != pooled.tools_hash else None,
+                                 tool_choice=tool_choice),
+                    timeout_seconds)
+            except RuntimeError:
+                if not pooled.conn.dead:
+                    raise
+                with _POOL_LOCK:
+                    _POOL.pop(key, None)
+                pooled.conn.close()
+                # Dead process: full resend on a fresh session.
+                return self._run_prompt(render_prompt(messages, tools, tool_choice),
+                                        model=model, timeout_seconds=timeout_seconds, effort=effort)
+            pooled.sent = incoming
+            pooled.last_answer = answer
+            pooled.tools_hash = tools_hash
+            return answer, reasoning
+        # Divergence / nothing new: stateless full resend, main intact.
+        return self._run_prompt(render_prompt(messages, tools, tool_choice),
+                                model=model, timeout_seconds=timeout_seconds, effort=effort)
+
     def _run_pooled(self, *, model, messages, tools, tool_choice, timeout_seconds, effort, scope):
         """Persistent session per conversation; delta prompts after first.
 
         Reuse only when incoming transcript extends exactly what the
-        session already saw (canonical prefix match) and the leading new
-        assistant message matches the session's last answer. Any
-        divergence (edit, compaction, background-review fork, model or
-        tools change via key) falls back to a stateless full resend and
-        never pollutes or evicts the main session.
+        session already saw. Divergence (edit, compaction, undo) falls
+        back to a stateless full resend and never pollutes main.
+        Model/effort/tools/tool_choice are NOT in the pool key:
+        switching reconfigures/updates the same ACP session in place,
+        like OpenCode GUI, instead of spawning a new visible session
+        (and sibling workspace) per change.
         """
         canonical_model = decode_model_id(model)
         if not canonical_model:
             raise ValueError(f"OpenCode Bridge cannot parse model id: {model!r}")
         key = (self.command, tuple(self.args), self.workspace,
-               os.environ.get("HERMES_HOME", ""), scope, canonical_model, effort or "",
-               _hash_json(tools), _hash_json(tool_choice))
+               os.environ.get("HERMES_HOME", ""), scope)
         incoming = _canonical_messages(messages)
         with _POOL_LOCK:
             _pool_reap_locked()
             pooled = _POOL.get(key)
-        if pooled is not None:
-            with pooled.lock:
-                delta = None
-                if (not pooled.conn.dead and len(incoming) > len(pooled.sent)
-                        and incoming[:len(pooled.sent)] == pooled.sent):
-                    rest = list(messages[len(pooled.sent):])
-                    if rest and rest[0].get("role") == "assistant":
-                        said = render_content(rest[0].get("content")).strip()
-                        if said and pooled.last_answer.strip() and said not in pooled.last_answer and pooled.last_answer.strip() not in said:
-                            rest = None  # divergent fork
-                        else:
-                            rest = rest[1:]
-                    delta = rest
-                if delta and _is_fork_request(delta):
+        if pooled is None:
+            # Serialize first-call creation per conversation.
+            with _create_lock(key):
+                with _POOL_LOCK:
+                    pooled = _POOL.get(key)
+                if pooled is None:
+                    conn = self._connect(timeout_seconds,
+                                         os.environ.get("HERMES_HOME", "") + "|" + scope)
                     try:
-                        return self._run_forked(pooled, delta, timeout_seconds)
-                    except RuntimeError:
-                        if pooled.conn.dead:
-                            raise
-                        # Fork unavailable: stateless full resend, never main.
-                        return self._run_prompt(render_prompt(messages, tools, tool_choice),
-                                                model=model, timeout_seconds=timeout_seconds, effort=effort)
-                if delta:
-                    try:
-                        answer, reasoning = self._prompt_on(pooled.conn, render_delta(delta), timeout_seconds)
-                    except RuntimeError:
-                        if not pooled.conn.dead:
-                            raise
-                        with _POOL_LOCK:
-                            _POOL.pop(key, None)
-                        pooled.conn.close()
-                    else:
-                        pooled.sent = incoming
-                        pooled.last_answer = answer
-                        pooled.last_used = time.monotonic()
-                        return answer, reasoning
-                elif delta is not None and not delta:
-                    pass  # nothing new: fall through to stateless
-                else:
-                    # Divergence: stateless full resend, main session intact.
-                    return self._run_prompt(render_prompt(messages, tools, tool_choice),
-                                            model=model, timeout_seconds=timeout_seconds, effort=effort)
-        # First call for this conversation (or pooled process died).
-        conn = self._connect(timeout_seconds,
-                             os.environ.get("HERMES_HOME", "") + "|" + scope)
-        try:
-            self._configure(conn, canonical_model, effort, timeout_seconds)
-            answer, reasoning = self._prompt_on(
-                conn, render_prompt(messages, tools, tool_choice), timeout_seconds)
-        except BaseException:
-            conn.close()
-            raise
-        pooled = _Pooled(conn, canonical_model, effort)
-        pooled.sent, pooled.last_answer = incoming, answer
-        with _POOL_LOCK:
-            old = _POOL.pop(key, None)
-            _POOL[key] = pooled
-            _pool_reap_locked()
-        if old is not None:
-            old.conn.close()
-        return answer, reasoning
+                        self._configure(conn, canonical_model, effort, timeout_seconds)
+                        answer, reasoning = self._prompt_on(
+                            conn, render_prompt(messages, tools, tool_choice), timeout_seconds)
+                    except BaseException:
+                        conn.close()
+                        raise
+                    pooled = _Pooled(conn, canonical_model, effort, _hash_json(tools))
+                    pooled.sent, pooled.last_answer = incoming, answer
+                    with _POOL_LOCK:
+                        _POOL[key] = pooled
+                        _pool_reap_locked()
+                    return answer, reasoning
+        with pooled.lock:
+            pooled.busy = True
+            pooled.last_used = time.monotonic()
+            try:
+                return self._run_pooled_locked(
+                    pooled, key, model=model, canonical_model=canonical_model,
+                    messages=messages, incoming=incoming, tools=tools,
+                    tool_choice=tool_choice, timeout_seconds=timeout_seconds,
+                    effort=effort)
+            finally:
+                pooled.busy = False
+                pooled.last_used = time.monotonic()
 
     def _create_chat_completion(self, *, model=None, messages=None, tools=None, tool_choice=None,
                                 timeout=None, stream=False, **kwargs):

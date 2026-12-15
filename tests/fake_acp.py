@@ -37,11 +37,15 @@ def config():
         {"id": "mode", "category": "mode", "currentValue": values["mode"],
          "options": [{"value": "plan"}] + ([] if SCENARIO == "missing-build" else [{"value": "build"}])},
         {"id": "model", "category": "model", "currentValue": values["model"],
-         "options": [{"value": MODEL}, {"value": "openai/paid-test-only"}]},
+         "options": [{"value": MODEL}, {"value": "opencode/nemotron-3.5-super-vl-free"},
+                     {"value": "openai/paid-test-only"}]},
     ] + ([] if SCENARIO == "no-effort" else [
         # Like OpenCode: effort variants belong to the model in force.
         {"id": "effort", "category": "thought_level", "currentValue": values["effort"],
-         "options": [{"value": v} for v in ("low", "high", "max", "default")]},
+         "options": [{"value": v} for v in (
+             ("none", "minimal", "low", "medium", "high", "xhigh", "default")
+             if "nemotron" in values["model"] else
+             ("low", "high", "max", "default"))]},
     ])
 
 
@@ -65,6 +69,8 @@ for line in sys.stdin:
         if not ((SCENARIO == "unconfirmed-model" and params["configId"] == "model")
                 or (SCENARIO == "unconfirmed-effort" and params["configId"] == "effort")):
             values[params["configId"]] = params["value"]
+        log({"event": "set_config", "session": params["sessionId"],
+             "configId": params["configId"], "value": params["value"]})
         result = {"configOptions": config()}
     elif method == "session/prompt":
         log({"event": "prompt", "session": request["params"]["sessionId"],

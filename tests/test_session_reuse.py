@@ -48,8 +48,10 @@ class SessionReuseTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in Path(self.log).read_text().splitlines()]
 
-    def call(self, messages, scope="scope-1", tools=TOOLS, model="opencode__deepseek-v4.1-flash-free"):
+    def call(self, messages, scope="scope-1", tools=TOOLS, model="opencode__deepseek-v4.1-flash-free", effort=None):
         kwargs = {"hermes_cache_scope_id": scope} if scope else {}
+        if effort:
+            kwargs["reasoning_effort"] = effort
         return self.client().chat.completions.create(
             model=model, messages=messages, tools=tools, timeout=10, **kwargs)
 
@@ -210,14 +212,17 @@ class SessionReuseTests(unittest.TestCase):
             self.assertNotIn("undone turn", prompt["text"])
             self.assertNotEqual(prompts[0]["session"], prompt["session"])
 
-    def test_model_switch_new_session(self):
+    def test_model_switch_reuses_session(self):
         m1 = [{"role": "user", "content": "hi"}]
         self.call(m1)
         self.call(m1 + [{"role": "assistant", "content": "FAKE_ACP_OK"},
                         {"role": "user", "content": "again"}],
                   model="openai__paid-test-only")
         prompts = [r for r in self.records() if r["event"] == "prompt"]
-        self.assertNotEqual(prompts[0]["session"], prompts[1]["session"])
+        # In-place set_config_option switch, like OpenCode GUI: same
+        # session, delta only, no new visible chat per switch.
+        self.assertEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertNotIn("hi", prompts[1]["text"].split("again")[0][-100:])
 
     def test_dead_pooled_process_recovers_full_resend(self):
         m1 = [{"role": "user", "content": "first"}]
@@ -312,16 +317,21 @@ class WorkspaceIsolationTests(unittest.TestCase):
     def test_data_home_platforms(self):
         env = {"HOME": "/home/u", "USERPROFILE": r"C:\Users\u",
                "LOCALAPPDATA": r"C:\Users\u\AppData\Local"}
-        self.assertEqual(acp._bridge_data_home({**env, "XDG_DATA_HOME": "/xdg"}, "linux"),
+        # _bridge_data_home joins with the host os.path, so on a Windows
+        # runner the linux/darwin cases come back with backslashes.
+        # Normalize separators; the layout is what is being tested.
+        def norm(path):
+            return path.replace("\\", "/")
+        self.assertEqual(norm(acp._bridge_data_home({**env, "XDG_DATA_HOME": "/xdg"}, "linux")),
                          "/xdg/opencode-bridge")
-        self.assertEqual(acp._bridge_data_home(env, "linux"),
+        self.assertEqual(norm(acp._bridge_data_home(env, "linux")),
                          "/home/u/.local/share/opencode-bridge")
-        self.assertEqual(acp._bridge_data_home(env, "darwin"),
+        self.assertEqual(norm(acp._bridge_data_home(env, "darwin")),
                          "/home/u/Library/Application Support/opencode-bridge")
         self.assertTrue(acp._bridge_data_home(env, "win32").endswith("opencode-bridge"))
         self.assertIn("AppData", acp._bridge_data_home(env, "win32"))
         # Relative XDG is invalid per spec; fall back to home-tree path.
-        self.assertEqual(acp._bridge_data_home({**env, "XDG_DATA_HOME": "rel"}, "linux"),
+        self.assertEqual(norm(acp._bridge_data_home({**env, "XDG_DATA_HOME": "rel"}, "linux")),
                          "/home/u/.local/share/opencode-bridge")
 
     def test_same_scope_recreated_workspace_same_path(self):
@@ -342,3 +352,79 @@ class WorkspaceIsolationTests(unittest.TestCase):
         self.assertEqual(len(news), 1)
         self.assertEqual(len(deletes), 1)
         self.assertFalse(Path(news[0]["cwd"]).exists())
+
+    def test_model_and_effort_switch_reuse_same_session(self):
+        m1 = [{"role": "user", "content": "first on deepseek"}]
+        r1 = self.call(m1, effort="low")
+        m2 = m1 + [{"role": "assistant", "content": r1.choices[0].message.content},
+                   {"role": "user", "content": "now nemotron medium"}]
+        r2 = self.call(m2, model="opencode__nemotron-3.5-super-vl-free", effort="medium")
+        m3 = m2 + [{"role": "assistant", "content": r2.choices[0].message.content},
+                   {"role": "user", "content": "back to deepseek"}]
+        self.call(m3, effort="medium")  # clamps to low on deepseek
+        sessions = [r for r in self.records() if r["event"] == "session/new"]
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len(sessions), 1)  # no new visible session per switch
+        self.assertEqual(len({p["session"] for p in prompts}), 1)
+        self.assertIn("now nemotron", prompts[1]["text"])
+        self.assertNotIn("first on deepseek", prompts[1]["text"])  # delta kept
+        sets = [(r["configId"], r["value"]) for r in self.records() if r["event"] == "set_config"]
+        self.assertIn(("model", "opencode/nemotron-3.5-super-vl-free"), sets)
+        self.assertIn(("effort", "medium"), sets)
+        self.assertIn(("model", "opencode/deepseek-v4.1-flash-free"), sets)
+        self.assertEqual(sets[-1], ("effort", "low"))  # medium -> low clamp
+
+
+
+class AuditRegressionTests(unittest.TestCase):
+    setUp = SessionReuseTests.setUp
+    tearDown = SessionReuseTests.tearDown
+    client = SessionReuseTests.client
+    records = SessionReuseTests.records
+    call = SessionReuseTests.call
+
+    def test_tools_change_reuses_session_updates_schemas_in_delta(self):
+        m1 = [{"role": "user", "content": "hi"}]
+        r1 = self.call(m1)
+        other = [{"type": "function", "function": {"name": "other_tool", "parameters": {"type": "object"}}}]
+        self.call(m1 + [{"role": "assistant", "content": r1.choices[0].message.content},
+                        {"role": "user", "content": "again"}], tools=other)
+        sessions = [r for r in self.records() if r["event"] == "session/new"]
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len(sessions), 1)  # no new session per tools change
+        self.assertIn("other_tool", prompts[1]["text"])  # schemas updated
+
+    def test_reap_never_closes_busy_session(self):
+        self.call([{"role": "user", "content": "hi"}])
+        pooled = next(iter(acp._POOL.values()))
+        pooled.busy = True
+        pooled.last_used -= acp._POOL_IDLE_SECONDS + 1
+        with acp._POOL_LOCK:
+            acp._pool_reap_locked()
+        self.assertEqual(len(acp._POOL), 1)
+        self.assertFalse(pooled.conn.dead)
+        pooled.busy = False
+        with acp._POOL_LOCK:
+            acp._pool_reap_locked()
+        self.assertEqual(len(acp._POOL), 0)
+        self.assertTrue(pooled.conn.dead)
+
+    def test_concurrent_first_calls_one_session(self):
+        errors = []
+        def worker(n):
+            try:
+                self.call([{"role": "user", "content": f"first {n}"}], scope="scope-race")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        self.assertEqual(errors, [])
+        sessions = [r for r in self.records() if r["event"] == "session/new"]
+        # One pooled creation; divergent later turns may go stateless,
+        # but no sibling workspace dirs for the pooled scope.
+        # No sibling suffix dirs (scope-hash-xxxxxxxx) from the race.
+        self.assertTrue(all(len(Path(r["cwd"]).name) == 16 for r in sessions))
+        self.assertEqual(len(acp._POOL), 1)
