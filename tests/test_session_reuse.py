@@ -1,6 +1,10 @@
 """Session-reuse tests: pooled ACP session, delta prompts, separation."""
+import copy
 import json
 import os
+import stat
+import time
+import types
 from pathlib import Path
 import sys
 import tempfile
@@ -28,6 +32,9 @@ class SessionReuseTests(unittest.TestCase):
     def tearDown(self):
         for pooled in list(acp._POOL.values()):
             pooled.conn.close()
+            if pooled.candidate_conn:
+                pooled.candidate_conn.close(delete_session=True,
+                                            remove_workspace=False)
         acp._POOL.clear()
         for key, value in self._saved_env.items():
             if value is None:
@@ -36,10 +43,10 @@ class SessionReuseTests(unittest.TestCase):
                 os.environ[key] = value
         self.tmp.cleanup()
 
-    def client(self):
+    def client(self, scenario="normal"):
         # Child env is allowlisted in production; inject log path via wrapper.
         code = (f"import os, runpy, sys; os.environ['FAKE_ACP_LOG']={self.log!r}; "
-                f"sys.argv=['fake_acp.py','normal']; "
+                f"sys.argv=['fake_acp.py',{scenario!r}]; "
                 f"runpy.run_path({str(ROOT / 'tests/fake_acp.py')!r}, run_name='__main__')")
         return acp.OpenCodeBridgeClient(command=sys.executable, args=["-c", code])
 
@@ -48,8 +55,10 @@ class SessionReuseTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in Path(self.log).read_text().splitlines()]
 
-    def call(self, messages, scope="scope-1", tools=TOOLS, model="opencode__deepseek-v4.1-flash-free", effort=None):
+    def call(self, messages, scope="scope-1", tools=TOOLS, model="opencode__deepseek-v4.1-flash-free", effort=None, session_id=None):
         kwargs = {"hermes_cache_scope_id": scope} if scope else {}
+        if session_id:
+            kwargs["hermes_session_id"] = session_id
         if effort:
             kwargs["reasoning_effort"] = effort
         return self.client().chat.completions.create(
@@ -181,22 +190,28 @@ class SessionReuseTests(unittest.TestCase):
         self.assertIn("keep this", prompts[1]["text"])
         self.assertNotIn("rewound away", prompts[1]["text"])
 
-    def test_resume_same_scope_reuse_and_evicted_full(self):
+    def test_resume_same_scope_reuse_and_evicted_resumes_delta(self):
         m1 = [{"role": "user", "content": "before resume"}]
         r1 = self.call(m1, scope="scope-resume")
         m2 = m1 + [{"role": "assistant", "content": r1.choices[0].message.content},
                    {"role": "user", "content": "resumed turn"}]
         self.call(m2, scope="scope-resume")  # exact extension: delta reuse
         for pooled in list(acp._POOL.values()):
-            pooled.conn.close()
-        acp._POOL.clear()  # evicted/restarted: resume must full-replay
+            # Reap-style eviction: subprocess stops, session + durable
+            # workspace binding stay resumable (never rmtree'd).
+            pooled.conn.close(delete_session=False, remove_workspace=False)
+            if pooled.candidate_conn:
+                pooled.candidate_conn.close(delete_session=False,
+                                            remove_workspace=False)
+        acp._POOL.clear()  # evicted/restarted: resume same, delta only
         self.call(m2 + [{"role": "assistant", "content": "FAKE_ACP_OK"},
                         {"role": "user", "content": "after eviction"}], scope="scope-resume")
         prompts = [r for r in self.records() if r["event"] == "prompt"]
         self.assertEqual(prompts[0]["session"], prompts[1]["session"])
         self.assertNotIn("before resume", prompts[1]["text"])
-        self.assertNotEqual(prompts[0]["session"], prompts[2]["session"])
-        self.assertIn("before resume", prompts[2]["text"])
+        self.assertEqual(prompts[0]["session"], prompts[2]["session"])
+        self.assertIn("after eviction", prompts[2]["text"])
+        self.assertNotIn("before resume", prompts[2]["text"])
 
     def test_undo_then_continue_never_duplicates(self):
         m1 = [{"role": "user", "content": "first"},
@@ -235,7 +250,13 @@ class SessionReuseTests(unittest.TestCase):
         r2 = self.call(m2)
         self.assertEqual(r2.choices[0].message.content, "FAKE_ACP_OK")
         prompts = [r for r in self.records() if r["event"] == "prompt"]
-        self.assertIn("first", prompts[-1]["text"])  # full resend after death
+        # Persisted binding resumes the same session with a delta,
+        # instead of a new visible conversation + full resend.
+        self.assertEqual(prompts[0]["session"], prompts[-1]["session"])
+        self.assertIn("second", prompts[-1]["text"])
+        self.assertNotIn("first", prompts[-1]["text"])
+        self.assertEqual(len([r for r in self.records() if r["event"] == "session/new"]), 1)
+        self.assertEqual(len([r for r in self.records() if r["event"] == "session/resume"]), 1)
 
     def test_concurrent_same_scope_serialized(self):
         m1 = [{"role": "user", "content": "base"}]
@@ -260,8 +281,7 @@ class SessionReuseTests(unittest.TestCase):
         self.call([{"role": "user", "content": "hi"}])
         pooled = next(iter(acp._POOL.values()))
         pooled.last_used -= acp._POOL_IDLE_SECONDS + 1
-        with acp._POOL_LOCK:
-            acp._pool_reap_locked()
+        acp._pool_reap()
         self.assertEqual(len(acp._POOL), 0)
         self.assertTrue(pooled.conn.dead)
 
@@ -276,7 +296,7 @@ class WorkspaceIsolationTests(unittest.TestCase):
     client = SessionReuseTests.client
     records = SessionReuseTests.records
     call = SessionReuseTests.call
-    def test_unique_workspace_per_scope_with_config_and_cleanup_on_reap(self):
+    def test_unique_workspace_per_scope_with_config_and_resumable_reap(self):
         self.call([{"role": "user", "content": "one"}], scope="scope-a")
         self.call([{"role": "user", "content": "two"}], scope="scope-b")
         news = [r for r in self.records() if r["event"] == "session/new"]
@@ -298,13 +318,15 @@ class WorkspaceIsolationTests(unittest.TestCase):
         # Idle reap deletes ACP sessions and removes workspaces.
         for pooled in acp._POOL.values():
             pooled.last_used -= acp._POOL_IDLE_SECONDS + 1
-        with acp._POOL_LOCK:
-            acp._pool_reap_locked()
+        acp._pool_reap()
         self.assertEqual(acp._POOL, {})
+        # Reap stops subprocesses only: sessions + workspace state stay
+        # resumable, so the next message continues the same visible
+        # conversation instead of deleting it and starting a new one.
         deletes = [r for r in self.records() if r["event"] == "session/delete"]
-        self.assertEqual(len(deletes), 2)
+        self.assertEqual(len(deletes), 0)
         for cwd in cwds:
-            self.assertFalse(Path(cwd).exists())
+            self.assertTrue((Path(cwd) / "bridge-session.json").exists())
 
     def test_stateless_call_deletes_session_and_workspace(self):
         self.call([{"role": "user", "content": "aux"}], scope=None)
@@ -341,8 +363,7 @@ class WorkspaceIsolationTests(unittest.TestCase):
         self.call([{"role": "user", "content": "one"}], scope="scope-a")
         for pooled in acp._POOL.values():
             pooled.last_used -= acp._POOL_IDLE_SECONDS + 1
-        with acp._POOL_LOCK:
-            acp._pool_reap_locked()
+        acp._pool_reap()
         self.call([{"role": "user", "content": "two"}], scope="scope-a")
         cwds = [r["cwd"] for r in self.records() if r["event"] == "session/new"]
         self.assertEqual(len(cwds), 2)
@@ -402,13 +423,11 @@ class AuditRegressionTests(unittest.TestCase):
         pooled = next(iter(acp._POOL.values()))
         pooled.busy = True
         pooled.last_used -= acp._POOL_IDLE_SECONDS + 1
-        with acp._POOL_LOCK:
-            acp._pool_reap_locked()
+        acp._pool_reap()
         self.assertEqual(len(acp._POOL), 1)
         self.assertFalse(pooled.conn.dead)
         pooled.busy = False
-        with acp._POOL_LOCK:
-            acp._pool_reap_locked()
+        acp._pool_reap()
         self.assertEqual(len(acp._POOL), 0)
         self.assertTrue(pooled.conn.dead)
 
@@ -431,3 +450,840 @@ class AuditRegressionTests(unittest.TestCase):
         # No sibling suffix dirs (scope-hash-xxxxxxxx) from the race.
         self.assertTrue(all(len(Path(r["cwd"]).name) == 16 for r in sessions))
         self.assertEqual(len(acp._POOL), 1)
+
+    def test_gateway_restart_resumes_same_session_delta(self):
+        m1 = [{"role": "user", "content": "before restart"}]
+        r1 = self.call(m1)
+        # Simulate gateway restart: subprocess killed, pool (in-memory)
+        # gone, workspace + persisted binding remain on disk.
+        pooled = next(iter(acp._POOL.values()))
+        pooled.conn.owner.stop(force=True)
+        pooled.conn.proc.wait(timeout=5)
+        acp._POOL.clear()
+        m2 = m1 + [{"role": "assistant", "content": r1.choices[0].message.content},
+                   {"role": "user", "content": "c"}]
+        self.call(m2)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len([r for r in self.records() if r["event"] == "session/new"]), 1)
+        self.assertEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertIn("c", prompts[1]["text"])
+        self.assertNotIn("before restart", prompts[1]["text"])  # delta only
+
+    def test_restart_with_divergent_transcript_keeps_old_until_promotion(self):
+        self.call([{"role": "user", "content": "old history"}])
+        pooled = next(iter(acp._POOL.values()))
+        old_sid = pooled.conn.sid
+        pooled.conn.owner.stop(force=True)
+        pooled.conn.proc.wait(timeout=5)
+        acp._POOL.clear()
+        r_new = self.call([{"role": "user", "content": "completely new history"}])
+        # Candidate seeded, old main NOT deleted before proof.
+        deletes = [r["session"] for r in self.records() if r["event"] == "session/delete"]
+        self.assertNotIn(old_sid, deletes)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertNotEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertIn("completely new history", prompts[1]["text"])
+        # Next turn extends candidate: promote, delta, old deleted once.
+        self.call([{"role": "user", "content": "completely new history"},
+                   {"role": "assistant", "content": r_new.choices[0].message.content},
+                   {"role": "user", "content": "continue new"}])
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(prompts[1]["session"], prompts[2]["session"])
+        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "continue new"}')
+        deletes = [r["session"] for r in self.records() if r["event"] == "session/delete"]
+        self.assertEqual(deletes.count(old_sid), 1)
+
+    def test_divergence_candidate_promotion_replaces_once_then_delta(self):
+        m1 = [{"role": "user", "content": "original"}]
+        r1 = self.call(m1)
+        # Compress/undo: divergent transcript seeds retained candidate.
+        c1 = [{"role": "system", "content": "summary"},
+              {"role": "user", "content": "after compress"}]
+        rc = self.call(c1)
+        # Next turn extends candidate: promote candidate itself with a
+        # delta (no second full resend), old main deleted once.
+        c2 = c1 + [{"role": "assistant", "content": rc.choices[0].message.content},
+                   {"role": "user", "content": "next after compress"}]
+        r2 = self.call(c2)
+        # Then delta again on the replaced session.
+        c3 = c2 + [{"role": "assistant", "content": r2.choices[0].message.content},
+                   {"role": "user", "content": "third"}]
+        self.call(c3)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertNotEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertEqual(prompts[1]["session"], prompts[2]["session"])  # candidate promoted
+        self.assertEqual(prompts[2]["session"], prompts[3]["session"])
+        self.assertIn("summary", prompts[1]["text"])       # candidate seed full once
+        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "next after compress"}')  # promote delta
+        self.assertNotIn("summary", prompts[3]["text"])    # delta after
+        deletes = [r["session"] for r in self.records() if r["event"] == "session/delete"]
+        self.assertIn(prompts[0]["session"], deletes)      # old main deleted
+
+    def test_volatile_system_prompt_each_turn_same_session_delta(self):
+        # Hermes rebuilds/ephemerally appends system bytes per turn on
+        # some surfaces (date/memory/model identity). That alone must
+        # not spawn a new visible conversation per user message.
+        m1 = [{"role": "system", "content": "SYS date=Mon memory=empty"},
+              {"role": "user", "content": "first question"}]
+        r1 = self.call(m1)
+        m2 = [{"role": "system", "content": "SYS date=Tue memory=workspace=/x"}] + m1[1:] + [
+            {"role": "assistant", "content": r1.choices[0].message.content},
+            {"role": "user", "content": "c"}]
+        r2 = self.call(m2)
+        m3 = [{"role": "system", "content": "SYS date=Wed memory=more"}] + m2[1:] + [
+            {"role": "assistant", "content": r2.choices[0].message.content},
+            {"role": "user", "content": "d"}]
+        self.call(m3)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len([r for r in self.records()
+                              if r["event"] == "session/new"]), 1)
+        self.assertEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertEqual(prompts[1]["session"], prompts[2]["session"])
+        self.assertIn("memory=workspace=/x", prompts[1]["text"])  # update rides delta
+        self.assertNotIn("first question", prompts[1]["text"])   # still delta
+        self.assertIn("memory=more", prompts[2]["text"])
+
+    def test_client_close_between_messages_keeps_pooled_session(self):
+        # Hermes closing/replacing the creating client between user
+        # messages (no gateway restart) must not kill the idle pooled
+        # subprocess or poison it via the old client's cancelled flag.
+        client = self.client()
+        m1 = [{"role": "user", "content": "first"}]
+        r1 = client.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free", messages=m1,
+            tools=TOOLS, timeout=10, hermes_cache_scope_id="scope-1")
+        client.close()
+        self.call(m1 + [{"role": "assistant",
+                         "content": r1.choices[0].message.content},
+                        {"role": "user", "content": "c"}])
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len([r for r in self.records()
+                              if r["event"] == "session/new"]), 1)
+        self.assertEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertNotIn("first", prompts[1]["text"].split("c")[0][-100:])
+
+    def test_assistant_representation_churn_same_session(self):
+        # None vs "" content and dict vs string tool arguments are the
+        # same history row replayed, not divergence.
+        m1 = [{"role": "user", "content": "check"}]
+        r1 = self.call(m1)
+        call = {"id": "t1", "type": "function",
+                "function": {"name": "check_connection",
+                             "arguments": {"status": "ok"}}}
+        m2 = m1 + [{"role": "assistant", "content": None, "tool_calls": [call]},
+                   {"role": "tool", "tool_call_id": "t1", "content": "done"},
+                   {"role": "user", "content": "next"}]
+        r2 = self.call(m2)
+        call2 = {"id": "t1", "type": "function",
+                 "function": {"name": "check_connection",
+                              "arguments": '{ "status" : "ok" }'}}
+        m3 = m1 + [{"role": "assistant", "content": "", "tool_calls": [call2]},
+                   {"role": "tool", "tool_call_id": "t1", "content": "done"},
+                   {"role": "user", "content": "next"},
+                   {"role": "assistant", "content": r2.choices[0].message.content},
+                   {"role": "user", "content": "again"}]
+        self.call(m3)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len([r for r in self.records()
+                              if r["event"] == "session/new"]), 1)
+        self.assertEqual(prompts[1]["session"], prompts[2]["session"])
+
+    def test_resume_with_volatile_system_same_session(self):
+        m1 = [{"role": "system", "content": "SYS v1"},
+              {"role": "user", "content": "before"}]
+        r1 = self.call(m1)
+        pooled = next(iter(acp._POOL.values()))
+        pooled.conn.owner.stop(force=True)
+        pooled.conn.proc.wait(timeout=5)
+        acp._POOL.clear()
+        m2 = [{"role": "system", "content": "SYS v2"}] + m1[1:] + [
+            {"role": "assistant", "content": r1.choices[0].message.content},
+            {"role": "user", "content": "c"}]
+        self.call(m2)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len([r for r in self.records()
+                              if r["event"] == "session/new"]), 1)
+        self.assertEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertIn("SYS v2", prompts[1]["text"])
+        self.assertNotIn("before", prompts[1]["text"])
+
+    def test_reap_then_resume_same_session(self):
+        m1 = [{"role": "user", "content": "hi"}]
+        r1 = self.call(m1)
+        pooled = next(iter(acp._POOL.values()))
+        pooled.last_used -= acp._POOL_IDLE_SECONDS + 1
+        acp._pool_reap()
+        self.assertEqual(len(acp._POOL), 0)
+        self.call(m1 + [{"role": "assistant", "content": r1.choices[0].message.content},
+                        {"role": "user", "content": "again"}])
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertNotIn("hi", prompts[1]["text"].split("again")[0][-100:])
+
+    def test_reconstructed_s1_seamless_pool_miss_resumes_delta(self):
+        # Reconstructed from uploaded s1/s2 OpenCode exports (2026-12-15):
+        # s1 seed + 4 tool-loop delta turns in one session, final answer,
+        # user "c", assistant reply, user seamless question. s2 was a
+        # full resend in the SAME scope workspace, which proves pooled
+        # creation after a pool miss (divergence would go stateless in a
+        # uuid workspace and delete on close). Pool cleared before the
+        # seamless turn simulates that proven miss; persisted binding
+        # must resume the same session with a delta, not session/new.
+        msgs = [{"role": "system", "content": "SYS"},
+                {"role": "user", "content": "c"}]
+        self.call(msgs)
+        for call_id, name in [("ws_inspect_1", "terminal"), ("ws_setup_1", "terminal"),
+                              ("ws_readme_1", "write_file"), ("mem_workspace_1", "memory")]:
+            msgs = msgs + [
+                {"role": "assistant", "content": None,
+                 "tool_calls": [{"id": call_id, "type": "function",
+                                 "function": {"name": name, "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": "result"}]
+            result = self.call(msgs)
+        msgs = msgs + [{"role": "assistant",
+                        "content": result.choices[0].message.content},
+                       {"role": "user", "content": "c"}]
+        result = self.call(msgs)
+        msgs = msgs + [{"role": "assistant",
+                        "content": result.choices[0].message.content}]
+        pooled = next(iter(acp._POOL.values()))
+        pooled.conn.owner.stop(force=True)
+        pooled.conn.proc.wait(timeout=5)
+        acp._POOL.clear()  # proven pool miss before seamless turn
+        self.call(msgs + [{"role": "user",
+                           "content": "what you suggest for windows seemless vm"}])
+        records = self.records()
+        prompts = [r for r in records if r["event"] == "prompt"]
+        self.assertEqual(len([r for r in records if r["event"] == "session/new"]), 1)
+        self.assertEqual(len({r["session"] for r in prompts}), 1)
+        self.assertIn("seemless vm", prompts[-1]["text"])
+        self.assertNotIn("SYS", prompts[-1]["text"])  # delta, not full resend
+        # Delta prompts are minimal: tool turn = result only, user turn =
+        # message only, no protocol reminder burying the new message.
+        self.assertEqual(prompts[0]["text"].count("REMOTE TOOL PROTOCOL"), 1)
+        self.assertEqual(prompts[1]["text"],
+                         '{"role": "tool", "content": "result", "tool_call_id": "ws_inspect_1"}')
+        self.assertEqual(prompts[-2]["text"], '{"role": "user", "content": "c"}')
+        self.assertEqual(prompts[-1]["text"],
+                         '{"role": "user", "content": "what you suggest for windows seemless vm"}')
+
+
+class FinalPlanTests(unittest.TestCase):
+    setUp = SessionReuseTests.setUp
+    tearDown = SessionReuseTests.tearDown
+    client = SessionReuseTests.client
+    records = SessionReuseTests.records
+    call = SessionReuseTests.call
+
+    def test_delegate_sibling_sub_scope_separate_sessions(self):
+        # Hermes delegate siblings share sub_ cache scope; binding must
+        # also key on session_id or siblings collide in one session.
+        self.call([{"role": "user", "content": "sibling A task"}],
+                  scope="sub_parenthash", session_id="child-a")
+        self.call([{"role": "user", "content": "sibling B task"}],
+                  scope="sub_parenthash", session_id="child-b")
+        self.call([{"role": "user", "content": "sibling A task"},
+                   {"role": "assistant", "content": "FAKE_ACP_OK"},
+                   {"role": "user", "content": "A next"}],
+                  scope="sub_parenthash", session_id="child-a")
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertNotEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertEqual(prompts[0]["session"], prompts[2]["session"])
+        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "A next"}')
+        self.assertEqual(len(acp._POOL), 2)
+
+    def test_compression_end_to_end_candidate_promote(self):
+        # Hermes owns compression: aux summary (no ids) stateless,
+        # compacted transcript seeds candidate, old uncompressed main
+        # intact until next turn extends candidate, then promoted +
+        # old deleted once. OpenCode compaction stays disabled.
+        m1 = [{"role": "system", "content": "SYS"},
+              {"role": "user", "content": "long history " * 50}]
+        r1 = self.call(m1, session_id="sess-1")
+        self.call([{"role": "user", "content": "summarize the above"}],
+                  scope=None)  # compression aux, no identity
+        compacted = [{"role": "system", "content": "SYS"},
+                     {"role": "user", "content": "SUMMARY of long history"},
+                     {"role": "user", "content": "after compress"}]
+        rc = self.call(compacted, session_id="sess-1")
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertNotEqual(prompts[0]["session"], prompts[2]["session"])
+        self.assertIn("SUMMARY", prompts[2]["text"])
+        deletes = [r["session"] for r in self.records()
+                   if r["event"] == "session/delete"]
+        self.assertNotIn(prompts[0]["session"], deletes)  # old intact
+        nxt = compacted + [
+            {"role": "assistant", "content": rc.choices[0].message.content},
+            {"role": "user", "content": "continue compacted"}]
+        self.call(nxt, session_id="sess-1")
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(prompts[2]["session"], prompts[3]["session"])
+        self.assertEqual(prompts[3]["text"], '{"role": "user", "content": "continue compacted"}')
+        deletes = [r["session"] for r in self.records()
+                   if r["event"] == "session/delete"]
+        self.assertEqual(deletes.count(prompts[0]["session"]), 1)
+
+    def test_candidate_dropped_when_main_extends(self):
+        m1 = [{"role": "user", "content": "main history"}]
+        r1 = self.call(m1)
+        self.call([{"role": "user", "content": "side stream"}])  # candidate
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        candidate_sid = prompts[1]["session"]
+        self.call(m1 + [{"role": "assistant",
+                         "content": r1.choices[0].message.content},
+                        {"role": "user", "content": "main next"}])
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(prompts[0]["session"], prompts[2]["session"])
+        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "main next"}')
+        deletes = [r["session"] for r in self.records()
+                   if r["event"] == "session/delete"]
+        self.assertIn(candidate_sid, deletes)
+        self.assertNotIn(prompts[0]["session"], deletes)
+
+    def test_candidate_survives_restart_then_promotes(self):
+        m1 = [{"role": "user", "content": "before compress"}]
+        self.call(m1)
+        compacted = [{"role": "user", "content": "SUMMARY"},
+                     {"role": "user", "content": "after compress"}]
+        rc = self.call(compacted)
+        pooled = next(iter(acp._POOL.values()))
+        pooled.conn.owner.stop(force=True)
+        pooled.conn.proc.wait(timeout=5)
+        if pooled.candidate_conn:
+            pooled.candidate_conn.owner.stop(force=True)
+            pooled.candidate_conn.proc.wait(timeout=5)
+        acp._POOL.clear()  # gateway restart between candidate/promote
+        self.call(compacted + [
+            {"role": "assistant", "content": rc.choices[0].message.content},
+            {"role": "user", "content": "continue"}])
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(prompts[1]["session"], prompts[2]["session"])
+        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "continue"}')
+        deletes = [r["session"] for r in self.records()
+                   if r["event"] == "session/delete"]
+        self.assertEqual(deletes.count(prompts[0]["session"]), 1)
+
+    def test_diagnostics_paths_hashes_no_content(self):
+        import logging
+        with self.assertLogs("opencode_bridge", level="INFO") as logs:
+            m1 = [{"role": "user", "content": "secret main text"}]
+            r1 = self.call(m1, session_id="sess-diag")
+            self.call(m1 + [{"role": "assistant",
+                             "content": r1.choices[0].message.content},
+                            {"role": "user", "content": "c"}],
+                      session_id="sess-diag")
+            self.call([{"role": "user", "content": "aux secret"}],
+                      scope=None)
+        joined = "\n".join(logs.output)
+        for path in ("path=seed", "path=delta", "path=aux-stateless"):
+            self.assertIn(path, joined)
+        self.assertIn("scope_hash=", joined)
+        self.assertNotIn("secret main text", joined)
+        self.assertNotIn("aux secret", joined)
+        self.assertNotIn("scope-1", joined)
+
+    def test_binding_state_records_session_metadata(self):
+        self.call([{"role": "user", "content": "hi"}],
+                  scope="scope-meta", session_id="sess-meta")
+        pooled = next(iter(acp._POOL.values()))
+        state = json.loads(
+            (Path(pooled.conn.workspace) / "bridge-session.json").read_text())
+        self.assertEqual(state["v"], 2)
+        self.assertEqual(state["hermesSessionId"], "sess-meta")
+        self.assertEqual(state["sessionId"], pooled.conn.sid)
+        self.assertNotIn("hi", json.dumps(state["sentHashes"]))
+
+
+class ReviewBugRegressionTests(unittest.TestCase):
+    """Proven review bugs H1-H5/M1-M5/M8/M9: one regression each."""
+    setUp = SessionReuseTests.setUp
+    tearDown = SessionReuseTests.tearDown
+    client = SessionReuseTests.client
+    records = SessionReuseTests.records
+    call = SessionReuseTests.call
+
+    def call_scenario(self, messages, scenario, scope="scope-1",
+                      tools=TOOLS, effort=None):
+        kwargs = {"hermes_cache_scope_id": scope}
+        if effort:
+            kwargs["reasoning_effort"] = effort
+        return self.client(scenario).chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free", messages=messages,
+            tools=tools, timeout=10, **kwargs)
+
+    def prompts(self):
+        return [r for r in self.records() if r["event"] == "prompt"]
+
+    def deletes(self):
+        return [r["session"] for r in self.records()
+                if r["event"] == "session/delete"]
+
+    def kill_pool(self):
+        for pooled in list(acp._POOL.values()):
+            pooled.conn.close(delete_session=False, remove_workspace=False)
+            if pooled.candidate_conn:
+                pooled.candidate_conn.close(delete_session=False,
+                                            remove_workspace=False)
+        acp._POOL.clear()
+
+    # H1: dead-pool eviction must not tear down a busy/queued entry.
+    def test_dead_busy_entry_not_evicted_by_concurrent_same_scope(self):
+        m1 = [{"role": "user", "content": "main history"}]
+        r1 = self.call(m1)
+        pooled = next(iter(acp._POOL.values()))
+        key = next(iter(acp._POOL))
+        main_sid = pooled.conn.sid
+        pooled.lock.acquire()
+        pooled.busy = True
+        pooled.conn.dead = True
+        errors, results = [], []
+        def worker():
+            try:
+                results.append(self.call(
+                    m1 + [{"role": "assistant",
+                           "content": r1.choices[0].message.content},
+                          {"role": "user", "content": "next"}]))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            time.sleep(0.3)
+            self.assertTrue(thread.is_alive())  # queued, not tearing down
+            self.assertIs(acp._POOL.get(key), pooled)
+        finally:
+            pooled.lock.release()
+        thread.join(timeout=20)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 1)
+        self.assertIs(acp._POOL.get(key), pooled)
+        self.assertNotIn(main_sid, self.deletes())
+
+    # H2: candidate conn adopted, so its delete survives creator cancel.
+    def test_candidate_delete_after_creating_client_cancelled(self):
+        m1 = [{"role": "user", "content": "main history"}]
+        r1 = self.call(m1)
+        creator = self.client()
+        creator.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=[{"role": "user", "content": "side stream"}],
+            tools=TOOLS, timeout=10, hermes_cache_scope_id="scope-1")
+        candidate_sid = self.prompts()[1]["session"]
+        creator.close()  # cancelled: would refuse candidate delete
+        self.call(m1 + [{"role": "assistant",
+                         "content": r1.choices[0].message.content},
+                        {"role": "user", "content": "main next"}])
+        self.assertIn(candidate_sid, self.deletes())
+
+    # H3: dead live candidate resumes by sid and promotes.
+    def test_dead_live_candidate_resumes_and_promotes(self):
+        self.call([{"role": "user", "content": "before compress"}])
+        compacted = [{"role": "user", "content": "SUMMARY"},
+                     {"role": "user", "content": "after compress"}]
+        rc = self.call(compacted)
+        pooled = next(iter(acp._POOL.values()))
+        pooled.candidate_conn.owner.stop(force=True)
+        pooled.candidate_conn.proc.wait(timeout=5)
+        self.call(compacted + [
+            {"role": "assistant", "content": rc.choices[0].message.content},
+            {"role": "user", "content": "continue"}])
+        prompts = self.prompts()
+        self.assertEqual(prompts[1]["session"], prompts[2]["session"])
+        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "continue"}')
+        self.assertEqual(self.deletes().count(prompts[0]["session"]), 1)
+
+    # H3 mid-delta death + M2 empty resume-fail session deleted.
+    def test_candidate_resume_fail_reseeds_and_deletes_empty(self):
+        self.call_scenario([{"role": "user", "content": "before"}],
+                           "resume-fail")
+        compacted = [{"role": "user", "content": "SUMMARY"},
+                     {"role": "user", "content": "after compress"}]
+        rc = self.call_scenario(compacted, "resume-fail")
+        pooled = next(iter(acp._POOL.values()))
+        pooled.candidate_conn.owner.stop(force=True)
+        pooled.candidate_conn.proc.wait(timeout=5)
+        extended = compacted + [
+            {"role": "assistant", "content": rc.choices[0].message.content},
+            {"role": "user", "content": "continue"}]
+        r2 = self.call_scenario(extended, "resume-fail")
+        prompts = self.prompts()
+        news = [r["session"] for r in self.records()
+                if r["event"] == "session/new"]
+        # main, candidate1, empty (failed resume), reseeded candidate2
+        self.assertEqual(len(news), 4)
+        self.assertEqual(prompts[2]["session"], news[3])
+        self.assertIn("SUMMARY", prompts[2]["text"])  # full reseed
+        self.assertIn(news[2], self.deletes())       # empty not orphaned
+        self.assertNotIn(prompts[1]["session"], self.deletes())  # pending
+        self.call_scenario(extended + [
+            {"role": "assistant", "content": r2.choices[0].message.content},
+            {"role": "user", "content": "promote now"}], "resume-fail")
+        prompts = self.prompts()
+        self.assertEqual(prompts[2]["session"], prompts[3]["session"])
+        self.assertIn(prompts[1]["session"], self.deletes())  # flushed
+        self.assertIn(prompts[0]["session"], self.deletes())
+
+    def test_candidate_dies_mid_delta_reseeds(self):
+        self.call([{"role": "user", "content": "before compress"}])
+        compacted = [{"role": "user", "content": "SUMMARY"},
+                     {"role": "user", "content": "after compress"}]
+        rc = self.call(compacted)
+        pooled = next(iter(acp._POOL.values()))
+        old_candidate_sid = pooled.candidate_conn.sid
+        def dying_request(*args, **kwargs):
+            pooled.candidate_conn.dead = True
+            raise RuntimeError("OpenCode ACP exited before replying")
+        pooled.candidate_conn.request = dying_request
+        extended = compacted + [
+            {"role": "assistant", "content": rc.choices[0].message.content},
+            {"role": "user", "content": "continue"}]
+        r2 = self.call(extended)
+        prompts = self.prompts()
+        self.assertNotEqual(prompts[2]["session"], old_candidate_sid)
+        self.assertIn("SUMMARY", prompts[2]["text"])  # fresh candidate seed
+        self.assertIn(old_candidate_sid, pooled.pending_delete_sids)
+        self.call(extended + [
+            {"role": "assistant", "content": r2.choices[0].message.content},
+            {"role": "user", "content": "promote now"}])
+        self.assertIn(old_candidate_sid, self.deletes())
+
+    # H4: durable workspace never rmtree'd on connection init failure.
+    def test_connect_pooled_init_failure_preserves_binding(self):
+        self.call([{"role": "user", "content": "hi"}])
+        pooled = next(iter(acp._POOL.values()))
+        state_path = Path(pooled.conn.workspace) / "bridge-session.json"
+        before = state_path.read_text()
+        self.kill_pool()
+        with self.assertRaises(RuntimeError):
+            self.client("invalid-json")._connect_pooled(5, "scope-1", [])
+        self.assertEqual(state_path.read_text(), before)
+
+    def test_replace_dead_init_failure_preserves_binding(self):
+        m1 = [{"role": "user", "content": "hi"}]
+        self.call(m1)
+        pooled = next(iter(acp._POOL.values()))
+        state_path = Path(pooled.conn.workspace) / "bridge-session.json"
+        before = state_path.read_text()
+        with self.assertRaises(RuntimeError):
+            self.client("invalid-json")._replace_dead_locked(
+                pooled, next(iter(acp._POOL)),
+                canonical_model="opencode/deepseek-v4.1-flash-free",
+                messages=m1, incoming=acp._canonical_messages(m1),
+                tools=TOOLS, tool_choice=None, timeout_seconds=5,
+                effort=None)
+        self.assertEqual(state_path.read_text(), before)
+
+    # H5: first prompt after resume force-configures; missing state
+    # model is not assumed to be the requested one.
+    def test_resume_force_configures_even_if_state_model_missing(self):
+        m1 = [{"role": "user", "content": "before restart"}]
+        r1 = self.call(m1, effort="low")
+        pooled = next(iter(acp._POOL.values()))
+        main_sid = pooled.conn.sid
+        state_path = Path(pooled.conn.workspace) / "bridge-session.json"
+        state = json.loads(state_path.read_text())
+        del state["model"], state["effort"]
+        state_path.write_text(json.dumps(state))
+        self.kill_pool()
+        before = len([r for r in self.records()
+                      if r["event"] == "set_config"])
+        self.call(m1 + [{"role": "assistant",
+                         "content": r1.choices[0].message.content},
+                        {"role": "user", "content": "c"}], effort="low")
+        sets = [r for r in self.records()
+                if r["event"] == "set_config"][before:]
+        self.assertIn((main_sid, "model",
+                       "opencode/deepseek-v4.1-flash-free"),
+                      [(r["session"], r["configId"], r["value"])
+                       for r in sets])
+        self.assertEqual(self.prompts()[-1]["text"], '{"role": "user", "content": "c"}')
+
+    def test_candidate_resume_force_configures(self):
+        self.call([{"role": "user", "content": "before compress"}])
+        compacted = [{"role": "user", "content": "SUMMARY"},
+                     {"role": "user", "content": "after compress"}]
+        rc = self.call(compacted)
+        candidate_sid = self.prompts()[1]["session"]
+        self.kill_pool()
+        before = len([r for r in self.records()
+                      if r["event"] == "set_config"])
+        self.call(compacted + [
+            {"role": "assistant", "content": rc.choices[0].message.content},
+            {"role": "user", "content": "continue"}])
+        sets = [r for r in self.records()
+                if r["event"] == "set_config"][before:]
+        self.assertIn(candidate_sid,
+                      [r["session"] for r in sets
+                       if r["configId"] == "model"])
+
+    def test_fork_after_resume_configures_fork_then_main(self):
+        m1 = [{"role": "user", "content": "main turn"}]
+        r1 = self.call(m1)
+        main_sid = self.prompts()[0]["session"]
+        self.kill_pool()
+        review = m1 + [{"role": "assistant",
+                        "content": r1.choices[0].message.content},
+                       {"role": "user", "content":
+                        "Review the conversation above and consider "
+                        "saving to memory if appropriate."}]
+        before = len([r for r in self.records()
+                      if r["event"] == "set_config"])
+        self.call(review)
+        fork_sid = self.prompts()[1]["session"]
+        sets = [r for r in self.records()
+                if r["event"] == "set_config"][before:]
+        self.assertIn(fork_sid, [r["session"] for r in sets
+                                 if r["configId"] == "model"])
+        before = len([r for r in self.records()
+                      if r["event"] == "set_config"])
+        self.call(m1 + [{"role": "assistant",
+                         "content": r1.choices[0].message.content},
+                        {"role": "user", "content": "main next"}])
+        sets = [r for r in self.records()
+                if r["event"] == "set_config"][before:]
+        # Main was still unconfirmed after the fork: configure it too.
+        self.assertIn(main_sid, [r["session"] for r in sets
+                                 if r["configId"] == "model"])
+
+    # M1: resume-failed seed pending-deletes the persisted candidate.
+    def test_resume_failed_seed_pending_deletes_candidate(self):
+        self.call([{"role": "user", "content": "main history"}])
+        self.call([{"role": "user", "content": "side stream"}])
+        main_sid, candidate_sid = (p["session"] for p in self.prompts())
+        pooled = next(iter(acp._POOL.values()))
+        workspace = pooled.conn.workspace
+        self.kill_pool()
+        m1 = [{"role": "user", "content": "main history"},
+              {"role": "assistant", "content": "FAKE_ACP_OK"},
+              {"role": "user", "content": "next"}]
+        r = self.call_scenario(m1, "resume-fail")
+        state = json.loads(
+            (Path(workspace) / "bridge-session.json").read_text())
+        self.assertIn(main_sid, state["pendingDeleteSids"])
+        self.assertIn(candidate_sid, state["pendingDeleteSids"])
+        self.call_scenario(m1 + [
+            {"role": "assistant", "content": r.choices[0].message.content},
+            {"role": "user", "content": "again"}], "resume-fail")
+        self.assertIn(main_sid, self.deletes())
+        self.assertIn(candidate_sid, self.deletes())
+
+    # M4: fork signature on pool miss never seeds/pollutes main.
+    def test_fork_pool_miss_no_binding_stateless(self):
+        fork = [{"role": "user", "content": "history"},
+                {"role": "assistant", "content": "FAKE_ACP_OK"},
+                {"role": "user", "content":
+                 "Review the conversation above and consider saving "
+                 "to memory if appropriate."}]
+        self.call(fork, scope="scope-fork")
+        self.assertEqual(len(acp._POOL), 0)
+        self.assertIn(self.prompts()[0]["session"], self.deletes())
+        self.call([{"role": "user", "content": "real main"}],
+                  scope="scope-fork")
+        prompts = self.prompts()
+        self.assertNotEqual(prompts[0]["session"], prompts[1]["session"])
+        self.assertIn("real main", prompts[1]["text"])
+        self.assertNotIn("Review the conversation", prompts[1]["text"])
+        self.assertEqual(len(acp._POOL), 1)
+
+    def test_fork_resume_failed_preserves_binding_stateless(self):
+        m1 = [{"role": "user", "content": "main turn"}]
+        r1 = self.call(m1)
+        main_sid = self.prompts()[0]["session"]
+        pooled = next(iter(acp._POOL.values()))
+        state_path = Path(pooled.conn.workspace) / "bridge-session.json"
+        before = state_path.read_text()
+        self.kill_pool()
+        review = m1 + [{"role": "assistant",
+                        "content": r1.choices[0].message.content},
+                       {"role": "user", "content":
+                        "Review the conversation above and consider "
+                        "saving to memory if appropriate."}]
+        self.call_scenario(review, "resume-fail")
+        self.assertEqual(len(acp._POOL), 0)
+        self.assertEqual(state_path.read_text(), before)
+        news = [r["session"] for r in self.records()
+                if r["event"] == "session/new"]
+        self.assertIn(news[1], self.deletes())  # empty replacement
+        self.call(m1 + [{"role": "assistant",
+                         "content": r1.choices[0].message.content},
+                        {"role": "user", "content": "main next"}])
+        self.assertEqual(self.prompts()[-1]["session"], main_sid)
+        self.assertEqual(self.prompts()[-1]["text"], '{"role": "user", "content": "main next"}')
+
+    # M5: reap skips claimed entries; just-resumed/seeded survive
+    # their insertion reap even over capacity.
+    def test_reap_skips_claimed_entry(self):
+        self.call([{"role": "user", "content": "hi"}])
+        pooled = next(iter(acp._POOL.values()))
+        pooled.claims = 1
+        pooled.last_used -= acp._POOL_IDLE_SECONDS + 1
+        acp._pool_reap()
+        self.assertEqual(len(acp._POOL), 1)
+        self.assertFalse(pooled.conn.dead)
+        pooled.claims = 0
+        acp._pool_reap()
+        self.assertEqual(len(acp._POOL), 0)
+
+    def _busy_fakes(self, count):
+        for index in range(count):
+            acp._POOL[("fake", index)] = types.SimpleNamespace(
+                busy=True, claims=0, last_used=0,
+                conn=types.SimpleNamespace(
+                    dead=False, close=lambda **kwargs: None),
+                candidate_conn=None)
+
+    def _drop_fakes(self):
+        for key in [k for k in acp._POOL if k[0] == "fake"]:
+            del acp._POOL[key]
+
+    def test_just_resumed_not_reaped_over_capacity(self):
+        m1 = [{"role": "user", "content": "before restart"}]
+        r1 = self.call(m1)
+        main_sid = self.prompts()[0]["session"]
+        self.kill_pool()
+        self._busy_fakes(acp._POOL_MAX - 1)
+        try:
+            self.call(m1 + [{"role": "assistant",
+                             "content": r1.choices[0].message.content},
+                            {"role": "user", "content": "c"}])
+            self.assertEqual(len(acp._POOL), acp._POOL_MAX)
+            self.assertEqual(self.prompts()[-1]["session"], main_sid)
+            self.assertEqual(self.prompts()[-1]["text"], '{"role": "user", "content": "c"}')
+        finally:
+            self._drop_fakes()
+
+    def test_just_seeded_not_reaped_over_capacity(self):
+        self._busy_fakes(acp._POOL_MAX - 1)
+        try:
+            self.call([{"role": "user", "content": "hi"}],
+                      scope="scope-seed")
+            self.assertEqual(len(acp._POOL), acp._POOL_MAX)
+            pooled = [v for k, v in acp._POOL.items()
+                      if k[0] != "fake"][0]
+            self.assertFalse(pooled.conn.dead)
+        finally:
+            self._drop_fakes()
+
+    # M8: state validation.
+    def test_state_validation(self):
+        workspace = Path(self.tmp.name) / "statews"
+        workspace.mkdir()
+        valid = {
+            "v": 2, "sessionId": "main-sid",
+            "sentHashes": ["a" * 64, "b" * 64],
+            "sentRoles": ["user", "assistant"],
+            "lastAnswer": "answer", "model": "m", "effort": None,
+            "toolsHash": "c" * 64, "hermesSessionId": "s",
+            "scopeHash": "d" * 16, "pendingDeleteSids": ["old-sid"],
+            "candidate": {
+                "sessionId": "cand-sid", "sentHashes": ["e" * 64],
+                "sentRoles": ["user"], "lastAnswer": "cand answer",
+                "model": None, "effort": "low", "toolsHash": ""},
+        }
+        def read(state):
+            (workspace / "bridge-session.json").write_text(
+                json.dumps(state))
+            return acp._read_state(str(workspace))
+        self.assertIsNotNone(read(valid))
+        minimal = {k: v for k, v in valid.items()
+                   if k not in ("model", "effort", "pendingDeleteSids",
+                                "candidate")}
+        self.assertIsNotNone(read(minimal))  # missing model is valid
+        def mutated(path, value):
+            state = copy.deepcopy(valid)
+            target = state
+            for part in path[:-1]:
+                target = target[part]
+            if value is ...:
+                del target[path[-1]]
+            else:
+                target[path[-1]] = value
+            return state
+        invalid = [
+            ("empty sessionId", mutated(["sessionId"], "")),
+            ("empty hashes", mutated(["sentHashes"], [])),
+            ("hash not hex", mutated(["sentHashes"], ["x" * 64, "b" * 64])),
+            ("hash short", mutated(["sentHashes"], ["a" * 12, "b" * 64])),
+            ("hash not str", mutated(["sentHashes"], [1, "b" * 64])),
+            ("roles length", mutated(["sentRoles"], ["user"])),
+            ("roles type", mutated(["sentRoles"], ["user", 3])),
+            ("roles missing", mutated(["sentRoles"], ...)),
+            ("lastAnswer type", mutated(["lastAnswer"], 3)),
+            ("lastAnswer missing", mutated(["lastAnswer"], ...)),
+            ("model type", mutated(["model"], 3)),
+            ("pending not list", mutated(["pendingDeleteSids"], "old")),
+            ("pending item type", mutated(["pendingDeleteSids"], [3])),
+            ("pending empty item", mutated(["pendingDeleteSids"], [""])),
+            ("pending names main",
+             mutated(["pendingDeleteSids"], ["main-sid"])),
+            ("candidate not dict", mutated(["candidate"], "cand")),
+            ("candidate empty sid",
+             mutated(["candidate", "sessionId"], "")),
+            ("candidate sid is main",
+             mutated(["candidate", "sessionId"], "main-sid")),
+            ("candidate empty hashes",
+             mutated(["candidate", "sentHashes"], [])),
+            ("candidate roles length",
+             mutated(["candidate", "sentRoles"], ["user", "user"])),
+            ("candidate lastAnswer type",
+             mutated(["candidate", "lastAnswer"], None)),
+            ("candidate model type", mutated(["candidate", "model"], 3)),
+        ]
+        for name, state in invalid:
+            with self.subTest(name=name):
+                self.assertIsNone(read(state))
+
+    # M9: state file permissions (lastAnswer is plaintext).
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_state_file_mode_0600(self):
+        m1 = [{"role": "user", "content": "hi"}]
+        r1 = self.call(m1)
+        pooled = next(iter(acp._POOL.values()))
+        state_path = Path(pooled.conn.workspace) / "bridge-session.json"
+        self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+        os.chmod(state_path, 0o644)
+        self.call(m1 + [{"role": "assistant",
+                         "content": r1.choices[0].message.content},
+                        {"role": "user", "content": "again"}])
+        self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+
+    # M3: pending deletes clear only when confirmed.
+    def test_delete_sid_bool_and_flush_retains_failures(self):
+        client = acp.OpenCodeBridgeClient.__new__(
+            acp.OpenCodeBridgeClient)
+        stub = types.SimpleNamespace(sid="live", dead=False, fail=True)
+        def request(method, params, timeout):
+            if method == "session/delete" and stub.fail \
+                    and params["sessionId"] == "bad":
+                raise RuntimeError("delete refused")
+            return {}
+        stub.request = request
+        self.assertTrue(client._delete_sid_on(stub, "good", 5))
+        self.assertFalse(client._delete_sid_on(stub, "bad", 5))
+        self.assertTrue(client._delete_sid_on(stub, "live", 5))
+        self.assertTrue(client._delete_sid_on(stub, "", 5))
+        stub.dead = True
+        self.assertFalse(client._delete_sid_on(stub, "good", 5))
+        stub.dead = False
+        pooled = types.SimpleNamespace(
+            conn=stub, pending_delete_sids=["bad", "good", "bad"])
+        client._flush_pending_deletes(pooled, 5)
+        self.assertEqual(pooled.pending_delete_sids, ["bad"])
+        stub.fail = False
+        client._flush_pending_deletes(pooled, 5)
+        self.assertEqual(pooled.pending_delete_sids, [])
+
+    def test_drop_candidate_unconfirmed_delete_becomes_pending(self):
+        self.call([{"role": "user", "content": "main history"}])
+        self.call([{"role": "user", "content": "side stream"}])
+        pooled = next(iter(acp._POOL.values()))
+        candidate_conn = pooled.candidate_conn
+        candidate_sid = candidate_conn.sid
+        real_close = candidate_conn.close
+        candidate_conn.close = lambda **kwargs: False
+        try:
+            self.client()._drop_candidate(pooled, 5)
+        finally:
+            real_close(delete_session=True, remove_workspace=False)
+        self.assertIsNone(pooled.candidate_conn)
+        self.assertIn(candidate_sid, pooled.pending_delete_sids)

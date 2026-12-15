@@ -59,10 +59,27 @@ for line in sys.stdin:
         result = {"protocolVersion": 1, "agentCapabilities": {}}
     elif method == "session/new":
         result = {"sessionId": SESSION_ID, "configOptions": config()}; log({"event": "session/new", "session": SESSION_ID, "cwd": request["params"].get("cwd")})
+    elif method == "session/resume":
+        if SCENARIO == "resume-transient":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "database is locked"}})
+            continue
+        if SCENARIO == "resume-fail":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "session not found"}})
+            continue
+        result = {"configOptions": config()}
+        log({"event": "session/resume", "session": request["params"]["sessionId"],
+             "cwd": request["params"].get("cwd")})
     elif method == "session/fork":
+        if SCENARIO == "fork-error":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "fork unavailable"}})
+            continue
         result = {"sessionId": SESSION_ID + "-fork", "configOptions": config()}
         log({"event": "session/fork", "session": SESSION_ID + "-fork", "from": request["params"]["sessionId"]})
     elif method in ("session/close", "session/delete"):
+        if SCENARIO == "delete-fail" and method == "session/delete":
+            log({"event": "session/delete-failed", "session": request["params"]["sessionId"]})
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "delete refused"}})
+            continue
         result = {}; log({"event": method, "session": request["params"]["sessionId"]})
     elif method == "session/set_config_option":
         params = request["params"]
@@ -80,6 +97,9 @@ for line in sys.stdin:
             time.sleep(30)
         if SCENARIO == "exit":
             sys.exit(3)
+        if SCENARIO == "fork-prompt-error" and request["params"]["sessionId"].endswith("-fork"):
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "provider error"}})
+            continue
         if SCENARIO == "rpc-error":
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Free usage limit reached (provider.free-limit, 429) token=sk-TESTSECRET123456789 https://example.test/x?key=abc"}})
             continue

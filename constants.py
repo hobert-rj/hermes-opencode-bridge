@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .launcher import resolve_opencode
 
-VERSION = "0.2.4"
+VERSION = "0.3.0"
 PROVIDER = "opencode-bridge"
 DISPLAY_NAME = "OpenCode Bridge (ACP)"
 BASE_URL = "acp://opencode-bridge"
@@ -62,7 +62,8 @@ def encode_model_id(model):
     if not isinstance(model, str) or not model:
         return model
     if "/" in model:
-        return model.replace("/", "__", 1)
+        provider, _, rest = model.partition("/")
+        return provider + "__" + rest.replace("/", "~2F")
     return model
 
 
@@ -77,7 +78,7 @@ def decode_model_id(model):
     if "/" in model:
         return model
     if "__" in model:
-        return model.replace("__", "/", 1)
+        return model.replace("__", "/", 1).replace("~2F", "/")
     if model.endswith("-free") or model == "big-pickle":
         return "opencode/" + model
     return None

@@ -19,9 +19,11 @@ def resolve_opencode():
     """Respect an explicit executable/PATH before common GUI installation paths."""
     override = os.environ.get("HERMES_OPENCODE_ACP_COMMAND", "").strip()
     if override:
-        return str(Path(override).expanduser())
+        # Relative override must resolve against the gateway cwd now,
+        # not the per-conversation workspace cwd at spawn time.
+        return str(Path(override).expanduser().resolve()) if os.sep in override or "/" in override else (shutil.which(override) or override)
     found = shutil.which("opencode")
-    if found:
+    if found and not found.lower().endswith(".ps1"):
         return found
     home = Path.home()
     directories = [home / ".bun/bin", home / ".opencode/bin", home / ".local/bin"]
@@ -55,7 +57,9 @@ def resolve_opencode():
         ])
         nvm = home / ".nvm/versions/node"
         if nvm.is_dir():
-            directories.extend(sorted(nvm.glob("*/bin"), reverse=True))
+            directories.extend(sorted(nvm.glob("*/bin"),
+                    key=lambda p: [int(x) if x.isdigit() else 0 for x in p.parent.name.lstrip("v").split(".")],
+                    reverse=True))
         names = ("opencode",)
     for directory in directories:
         for name in names:
@@ -257,7 +261,7 @@ class ProcessTree:
             try:
                 if self._job:
                     self._job.stop()
-                elif PLATFORM != "win32":
+                elif PLATFORM != "win32" and self.proc.poll() is None:
                     os.killpg(self.proc.pid, signal.SIGKILL if force else signal.SIGTERM)
                 elif self.proc.poll() is None:
                     self.proc.kill()

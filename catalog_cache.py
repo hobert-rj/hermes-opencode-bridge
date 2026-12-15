@@ -20,6 +20,7 @@ import json
 import os
 import sqlite3
 import subprocess
+from urllib.parse import quote
 from pathlib import Path
 
 
@@ -36,6 +37,9 @@ def _db_candidates():
     appdata = os.environ.get("APPDATA")
     if appdata:
         yield Path(appdata) / "opencode" / "opencode.db"
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        yield Path(local) / "opencode" / "opencode.db"
 
 
 def _context_of(model):
@@ -45,7 +49,7 @@ def _context_of(model):
     # Effective window: an explicit input cap below the total context is
     # what a prompt can actually use.
     values = [limit.get(k) for k in ("input", "context")]
-    values = [v for v in values if isinstance(v, int) and v > 0]
+    values = [v for v in values if isinstance(v, int) and not isinstance(v, bool) and v > 0]
     return min(values) if values else None
 
 
@@ -60,19 +64,19 @@ def parse_model_list(payload):
         provider_id = model.get("providerID")
         model_id = model.get("id") or model.get("modelID")
         context = _context_of(model)
-        if provider_id and model_id and context:
+        if isinstance(provider_id, str) and isinstance(model_id, str) and provider_id and model_id and context:
             windows[f"{provider_id}/{model_id}"] = context
     return windows
 
 
-def _api_context_windows(command, cwd):
+def _api_context_windows(command, cwd, timeout=20.0):
     """Standard source: `opencode api model.list`."""
     if not command:
         return {}
     try:
         proc = subprocess.run(
             [command, "api", "model.list"],
-            cwd=cwd, capture_output=True, text=True, timeout=20.0)
+            cwd=cwd, capture_output=True, text=True, timeout=max(1.0, min(float(timeout), 20.0)))
         if proc.returncode != 0:
             return {}
         return parse_model_list(json.loads(proc.stdout))
@@ -85,7 +89,7 @@ def _cache_context_windows():
         try:
             if not db.is_file():
                 continue
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+            con = sqlite3.connect("file:" + quote(str(db)) + "?mode=ro", uri=True, timeout=2.0)
             try:
                 row = con.execute(
                     "SELECT value FROM kv WHERE key LIKE 'models-dev:%:catalog' "
@@ -103,10 +107,11 @@ def _cache_context_windows():
                 for model in provider.get("models") or []:
                     if not isinstance(model, dict):
                         continue
-                    provider_id = model.get("providerID") or (provider.get("info") or {}).get("id")
+                    info = provider.get("info") if isinstance(provider.get("info"), dict) else {}
+                    provider_id = model.get("providerID") or info.get("id")
                     model_id = model.get("id") or model.get("modelID")
                     context = _context_of(model)
-                    if provider_id and model_id and context:
+                    if isinstance(provider_id, str) and isinstance(model_id, str) and provider_id and model_id and context:
                         windows[f"{provider_id}/{model_id}"] = context
             if windows:
                 return windows
@@ -115,9 +120,9 @@ def _cache_context_windows():
     return {}
 
 
-def model_context_windows(command=None, cwd=None):
+def model_context_windows(command=None, cwd=None, timeout=20.0):
     """{canonical 'provider/model': context_window}: server API first,
     CLI catalog cache filling gaps (unauthenticated free catalog)."""
     windows = _cache_context_windows()
-    windows.update(_api_context_windows(command, cwd))
+    windows.update(_api_context_windows(command, cwd, timeout))
     return windows

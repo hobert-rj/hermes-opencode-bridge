@@ -43,3 +43,5 @@ jobs:
         run: npm install --prefix .opencode-runtime --no-audit --no-fund @opencode/cli@2.4.3
       - name: Verify actual npm launcher, ACP handshake and model/Build selection
         run: python tests/smoke_cli.py --npm-prefix .opencode-runtime
+      - name: Verify ACP session fork/resume/delete lifecycle (no inference)
+        run: python tests/smoke_acp_lifecycle.py --npm-prefix .opencode-runtime

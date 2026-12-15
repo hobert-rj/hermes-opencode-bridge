@@ -15,7 +15,7 @@ from .constants import BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WINDOW, DEFAULT_MOD
 # OpenCode CLI at runtime. setup_reasoning_efforts must be cache-only
 # (Hermes calls it on picker/request paths), so it reads this cache and
 # falls back to the constants snapshot before the first live probe.
-_LIVE = {"models": None, "efforts": {}, "labels": {}, "contexts": {}, "at": 0.0}
+_LIVE = {"models": None, "efforts": {}, "labels": {}, "contexts": {}, "at": 0.0, "command": None}
 _LIVE_TTL = 600.0
 _REFRESH_LOCK = threading.Lock()
 
@@ -45,10 +45,19 @@ class OpenCodeBridgeProfile(ProviderProfile):
         Cached for _LIVE_TTL: every refresh spawns a discovery ACP
         session (visible in OpenCode GUI until deleted on close), so
         picker/probe/fetch must not respawn it per call."""
-        if not force and _LIVE["models"] and time.monotonic() - _LIVE["at"] <= _LIVE_TTL:
+        # Cache empty results too (short negative TTL): an unreachable
+        # CLI otherwise respawns a discovery session on every picker
+        # call. Command is part of the key: a changed override must
+        # not serve the previous binary's catalog.
+        ttl = _LIVE_TTL if _LIVE["models"] else 60.0
+        fresh = (_LIVE["models"] is not None
+                 and _LIVE.get("command") == opencode_command()
+                 and time.monotonic() - _LIVE["at"] <= ttl)
+        if not force and fresh:
             return _LIVE["models"]
         with _REFRESH_LOCK:
-            if not force and _LIVE["models"] and time.monotonic() - _LIVE["at"] <= _LIVE_TTL:
+            ttl = _LIVE_TTL if _LIVE["models"] else 60.0
+            if not force and _LIVE["models"] is not None and _LIVE.get("command") == opencode_command() and time.monotonic() - _LIVE["at"] <= ttl:
                 return _LIVE["models"]
             return self._refresh_live_locked(timeout)
 
@@ -58,13 +67,16 @@ class OpenCodeBridgeProfile(ProviderProfile):
             models, efforts, labels = client.list_models_with_efforts(timeout_seconds=timeout)
         finally:
             client.close()
+        if not models:
+            _LIVE.update(models=[], efforts={}, labels={}, contexts={},
+                         at=time.monotonic(), command=opencode_command())
         if models:
             from .constants import decode_model_id
-            windows = model_context_windows(opencode_command(), str(WORKSPACE))
+            windows = model_context_windows(opencode_command(), str(WORKSPACE), timeout=timeout)
             contexts = {m: windows[decode_model_id(m)] for m in models
                         if decode_model_id(m) in windows}
             _LIVE.update(models=models, efforts=efforts, labels=labels,
-                         contexts=contexts, at=time.monotonic())
+                         contexts=contexts, at=time.monotonic(), command=opencode_command())
             # Keep Hermes' capability catalog truthful: context window
             # from OpenCode's server API / catalog cache (free/paid
             # variants differ), conservative fallback only when unknown;
@@ -88,7 +100,7 @@ class OpenCodeBridgeProfile(ProviderProfile):
 
     def fetch_models(self, *, api_key=None, base_url=None, timeout=15.0):
         try:
-            return self._refresh_live(timeout=max(timeout, 30.0)) or None
+            return self._refresh_live(timeout=timeout) or None
         except (OSError, RuntimeError, TimeoutError, ValueError):
             return None
 
@@ -185,13 +197,13 @@ class OpenCodeBridgeProfile(ProviderProfile):
         if not (base_url or "").startswith("acp://"):
             return None
         try:
-            models = self._refresh_live(timeout=max(timeout, 30.0))
+            models = self._refresh_live(timeout=timeout)
         except (OSError, RuntimeError, TimeoutError, ValueError):
             return None, base_url, base_url
         return models or None, base_url, base_url
 
     def invalidate_catalog_cache(self):
-        _LIVE.update(models=None, efforts={}, labels={}, contexts={}, at=0.0)
+        _LIVE.update(models=None, efforts={}, labels={}, contexts={}, at=0.0, command=None)
 
     def external_auth_evidence(self):
         status = self.setup_status()
@@ -250,7 +262,13 @@ profile.login_args = ("auth", "login")
 # by the text transport, so auxiliary calls should omit them up front.
 profile.supports_streaming = False
 profile.unsupported_response_formats = ("json_schema", "json_object")
-profile.picker_catalog = lambda force_refresh=False: profile._refresh_live(force=force_refresh)
+def _picker_catalog(force_refresh=False):
+    try:
+        rows = profile._refresh_live(force=force_refresh)
+    except Exception:
+        return None
+    return rows or None
+profile.picker_catalog = _picker_catalog
 profile.account_status = lambda: {
     "logged_in": profile.setup_status()["available"],
     "source": "OpenCode CLI",
@@ -261,7 +279,7 @@ def _classify_api_error(error, *, status_code=None, error_code=None,
     """OpenCode free-tier limit is a rate limit, not an auth failure."""
     text = f"{error_code or ''} {message or ''} {error}".lower()
     if status_code == 429 or any(marker in text for marker in ("free-limit", "free usage limit", "rate limit", "rate_limit", "too many requests", "429", "quota exceeded")):
-        return {"category": "rate_limit", "retryable": True,
+        return {"reason": "rate_limit", "category": "rate_limit", "retryable": True,
                 "message": "OpenCode free usage limit reached; wait or switch models."}
     return None
 profile.classify_api_error = _classify_api_error

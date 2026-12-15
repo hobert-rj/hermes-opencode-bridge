@@ -167,7 +167,21 @@ class ProtocolTests(unittest.TestCase):
         ])
         self.assertIn("history-id", prompt)
         self.assertIn("real result", prompt)
-        self.assertIn("prior remote tool requests", prompt)
+        self.assertIn("tool_calls", prompt)
+
+    def test_seed_carries_protocol_once(self):
+        prompt = acp.render_prompt([{"role": "user", "content": "c"}], TOOLS)
+        self.assertEqual(prompt.count("REMOTE TOOL PROTOCOL"), 1)
+        self.assertIn('{"role": "user", "content": "c"}', prompt)
+
+    def test_delta_tool_turn_is_result_only(self):
+        delta = acp.render_delta([{"role": "tool", "tool_call_id": "mem_workspace_1",
+                                   "content": '{"success": true}'}])
+        self.assertEqual(delta, json.dumps({"role": "tool", "content": '{"success": true}', "tool_call_id": "mem_workspace_1"}))
+
+    def test_delta_user_turn_is_message_only(self):
+        self.assertEqual(acp.render_delta([{"role": "user", "content": "c"}]),
+                         '{"role": "user", "content": "c"}')
 
     def test_image_attachments_fail_instead_of_disappearing(self):
         with self.assertRaises(ValueError):

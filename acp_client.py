@@ -3,8 +3,10 @@
 The operator selects the OpenCode CLI (or its Windows batch launcher). All host
 work is returned as remote tool calls; this module never executes model tools.
 """
+from collections import deque
 from contextlib import contextmanager
 import hashlib
+import logging
 import json
 import math
 import ntpath
@@ -24,7 +26,22 @@ from .constants import BASE_URL, DEFAULT_MODEL, EFFORT_PROBE_BUDGET_SECONDS, FAL
 from .launcher import ProcessTree
 
 BRIDGE_MODE = "build"
+_LOG = logging.getLogger("opencode_bridge")
 MAX_FRAME = 4 * 1024 * 1024
+# Bounded transport queues: a pooled connection sits idle between
+# Hermes turns while its subprocess may keep emitting notifications.
+# Idle notifications are dropped (never queued stale into the next
+# prompt); during a request the pump applies pipe backpressure once
+# the queued byte/item budget is full instead of growing without
+# bound. Sends go through a writer thread so a full stdin pipe can
+# never block a Hermes thread past its deadline/cancellation.
+_INBOX_MAX_ITEMS = 1024
+_INBOX_MAX_BYTES = 8 * 1024 * 1024
+_SEND_QUEUE_MAX = 8
+# Pending-delete flush budget per call: confirmed deletes clear,
+# everything else stays pending (rotated) for a later flush.
+_FLUSH_MAX_PER_CALL = 8
+_FLUSH_BUDGET_SECONDS = 5.0
 OPEN_TAG, CLOSE_TAG = "<hermes_tool_call>", "</hermes_tool_call>"
 CONTRACT = (
     "REMOTE TOOL PROTOCOL: This conversation belongs to Hermes, not OpenCode. "
@@ -78,6 +95,49 @@ def _sanitize_vendor_error(error):
     return text[:300]
 
 
+class _AcpRpcError(RuntimeError):
+    """ACP JSON-RPC error response, carrying code/detail so callers
+    can tell a definitive "session gone" from a transient failure
+    (DB lock, provider hiccup) that must not destroy a binding."""
+    def __init__(self, method, code, detail):
+        self.method, self.code, self.detail = method, code, detail
+        super().__init__(f"OpenCode ACP {method} failed (code {code})"
+                         + (f": {detail}" if detail else ""))
+
+
+class _ResumeTransient(RuntimeError):
+    """session/resume failed for a reason that does not prove the
+    session is gone. The persisted binding must be preserved and the
+    turn failed for retry, never reseeded over an intact session."""
+
+
+class _ForkPromptFailed(RuntimeError):
+    """Fork prompt was dispatched and failed: a stateless retry would
+    prompt a second time for one Hermes turn, so propagate instead."""
+
+
+_GONE_RE = re.compile(
+    r"not found|no such|does not exist|unknown session|"
+    r"session[^.]{0,40}\b(deleted|gone|missing|expired)\b", re.IGNORECASE)
+
+
+def _definitively_gone(exc, unsupported_ok=False):
+    """True only when an ACP error proves the session does not exist.
+    For resume, method-unsupported (-32601) also counts: the session
+    is unreachable on this CLI either way. For delete it must not:
+    unsupported delete means the session still exists. Timeouts,
+    process exit, cancellation and other RPC errors are transient:
+    the session record in OpenCode may be perfectly intact."""
+    if not isinstance(exc, _AcpRpcError):
+        return False
+    if unsupported_ok and exc.code == -32601:
+        return True
+    detail = exc.detail or ""
+    if "method" in detail.lower():
+        return False  # "method not found" is not "session not found"
+    return bool(_GONE_RE.search(detail))
+
+
 class Record(SimpleNamespace):
     """Structural OpenAI-compatible result with no SDK dependency."""
     def model_dump(self, *, exclude_none=False, **kwargs):
@@ -94,7 +154,8 @@ class Record(SimpleNamespace):
 
 
 def child_environment():
-    return {key: value for key, value in os.environ.items() if key in CHILD_ENV_NAMES}
+    allowed={k.upper() for k in CHILD_ENV_NAMES}
+    return {key: value for key, value in os.environ.items() if key.upper() in allowed}
 
 
 def _bridge_data_home(env=None, platform=None):
@@ -248,31 +309,242 @@ def render_content(content):
     return json.dumps(content, ensure_ascii=False)
 
 
+def _render_message(message):
+    # Structured JSON per message: content cannot forge a role label
+    # (a raw "Assistant:\n..." line inside user text was previously
+    # indistinguishable from a real transcript row).
+    row = {"role": str(message.get("role", "context")),
+           "content": render_content(message.get("content"))}
+    if message.get("tool_call_id"):
+        row["tool_call_id"] = str(message["tool_call_id"])
+    if message.get("name"):
+        row["name"] = str(message["name"])
+    if message.get("tool_calls"):
+        row["tool_calls"] = message["tool_calls"]
+    return json.dumps(row, ensure_ascii=False)
+
+
 def render_prompt(messages, tools=None, tool_choice=None):
     parts = [CONTRACT]
     if tools:
         parts.append("Remote Hermes tools (OpenAI function schemas):\n" + json.dumps(tools, ensure_ascii=False))
     if tool_choice is not None:
         parts.append("Remote tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
-    parts.append("Conversation transcript:")
-    for message in messages or []:
-        role = str(message.get("role", "context"))
-        label = role.capitalize()
-        if role == "tool":
-            label += " result for " + str(message.get("tool_call_id", "unknown"))
-        content = render_content(message.get("content"))
-        if content:
-            parts.append(label + ":\n" + content)
-        if message.get("tool_calls"):
-            parts.append("Assistant's prior remote tool requests:\n" + json.dumps(message["tool_calls"], ensure_ascii=False))
-    parts.extend(["Continue from the latest user request, using actual tool results already in the transcript.", CONTRACT])
+    parts.append("Conversation transcript (one JSON object per message):")
+    parts.extend(_render_message(m) for m in messages or [])
     return "\n\n".join(parts)
 
 
+def _canonical_content(content):
+    # Representation churn between Hermes iterations/DB replay must not
+    # read as transcript divergence: None vs "", text-part list vs the
+    # joined string it renders to.
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in (None, "text", "input_text", "output_text"):
+                parts.append(str(item.get("text", "")))
+            else:
+                return json.dumps(content, sort_keys=True, ensure_ascii=False, default=str)
+        return "\n".join(parts)
+    return json.dumps(content, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _canonical_tool_calls(tool_calls):
+    if not tool_calls:
+        return None
+    normalized = []
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            normalized.append(call)
+            continue
+        function = call.get("function") if isinstance(call.get("function"), dict) else {}
+        arguments = function.get("arguments", "{}")
+        try:
+            decoded = _decode_arguments(arguments)
+            if isinstance(decoded, dict):
+                arguments = json.dumps(decoded, sort_keys=True, ensure_ascii=False)
+        except Exception:
+            pass  # unparseable arguments stay verbatim; mismatch = divergence
+        normalized.append({"id": call.get("id") or call.get("call_id"),
+                           "type": call.get("type") or "function",
+                           "function": {"name": function.get("name"),
+                                        "arguments": arguments}})
+    return normalized
+
+
+_CANONICAL_DROP = frozenset({"reasoning", "reasoning_content",
+                             "reasoning_details"})
+
+
 def _canonical_messages(messages):
-    return [json.dumps({k: m.get(k) for k in ("role", "content", "tool_calls", "tool_call_id")},
-                        sort_keys=True, ensure_ascii=False, default=str)
-            for m in messages or []]
+    # Keep every field except volatile reasoning projections: dropping
+    # name/function_call/etc. made different transcripts fingerprint
+    # identical, so a divergent history could delta into main.
+    rows = []
+    for m in messages or []:
+        row = {k: v for k, v in m.items() if k not in _CANONICAL_DROP}
+        row["content"] = _canonical_content(m.get("content"))
+        row["tool_calls"] = _canonical_tool_calls(m.get("tool_calls"))
+        rows.append(json.dumps(row, sort_keys=True,
+                               ensure_ascii=False, default=str))
+    return rows
+
+
+def _leading_system_count(canonical):
+    count = 0
+    for item in canonical:
+        try:
+            role = json.loads(item).get("role")
+        except Exception:
+            break
+        if role != "system":
+            break
+        count += 1
+    return count
+
+
+def _prefix_extension(sent, incoming):
+    """(rest_start, system_changed) if incoming extends sent, else None.
+
+    Exact prefix, except the LEADING system message(s) may differ:
+    Hermes rebuilds/ephemerally appends system bytes per turn on some
+    surfaces (date, memory, model identity, gateway context), and
+    treating that as divergence spawned a new visible OpenCode
+    conversation per user message. Non-system history must still
+    match exactly, so undo/edit/compress (which rewrite non-system
+    rows) still diverge and resync; a changed system prompt rides
+    the delta as an update instead of being silently dropped."""
+    sent_system = _leading_system_count(sent)
+    incoming_system = _leading_system_count(incoming)
+    body = sent[sent_system:]
+    if not body:
+        return None
+    if len(incoming) <= incoming_system + len(body):
+        return None
+    if incoming[incoming_system:incoming_system + len(body)] != body:
+        return None
+    return (incoming_system + len(body),
+            incoming[:incoming_system] != sent[:sent_system])
+
+
+def _mismatch_detail(sent, incoming):
+    """First differing canonical message, content-free: index, roles,
+    differing field names, lengths and short hashes only. Diagnostic
+    for session-churn reports; never logs transcript content."""
+    sent_system = _leading_system_count(sent)
+    incoming_system = _leading_system_count(incoming)
+    body, rest = sent[sent_system:], incoming[incoming_system:]
+    for index, (old, new) in enumerate(zip(body, rest)):
+        if old == new:
+            continue
+        try:
+            old_d, new_d = json.loads(old), json.loads(new)
+        except Exception:
+            return {"index": index, "unparseable": True}
+        fields = [k for k in ("role", "content", "tool_calls", "tool_call_id")
+                  if old_d.get(k) != new_d.get(k)]
+        return {"index": index, "sent_role": old_d.get("role"),
+                "incoming_role": new_d.get("role"), "fields": fields,
+                "sent_len": len(old), "incoming_len": len(new),
+                "sent_hash": hashlib.sha256(old.encode()).hexdigest()[:12],
+                "incoming_hash": hashlib.sha256(new.encode()).hexdigest()[:12]}
+    return {"index": min(len(body), len(rest)), "fields": ["length"],
+            "sent_len": len(body), "incoming_len": len(rest)}
+
+
+def _message_hashes(canonical):
+    return [hashlib.sha256(item.encode()).hexdigest() for item in canonical]
+
+
+def _message_roles(canonical):
+    roles = []
+    for item in canonical:
+        try:
+            roles.append(json.loads(item).get("role"))
+        except Exception:
+            roles.append(None)
+    return roles
+
+
+def _prefix_extension_hashes(sent_hashes, sent_roles, incoming):
+    """Hash form of _prefix_extension, for bindings restored after a
+    restart where only hashes/roles were persisted (never transcript)."""
+    sent_system = 0
+    while sent_system < len(sent_roles) and sent_roles[sent_system] == "system":
+        sent_system += 1
+    incoming_system = _leading_system_count(incoming)
+    body = sent_hashes[sent_system:]
+    if not body or len(sent_hashes) != len(sent_roles):
+        return None
+    incoming_hashes = _message_hashes(incoming)
+    if len(incoming) <= incoming_system + len(body):
+        return None
+    if incoming_hashes[incoming_system:incoming_system + len(body)] != body:
+        return None
+    return (incoming_system + len(body),
+            incoming_hashes[:incoming_system] != sent_hashes[:sent_system])
+
+
+def _mismatch_detail_hashes(sent_hashes, sent_roles, incoming):
+    sent_system = 0
+    while sent_system < len(sent_roles) and sent_roles[sent_system] == "system":
+        sent_system += 1
+    incoming_system = _leading_system_count(incoming)
+    body = sent_hashes[sent_system:]
+    rest = _message_hashes(incoming)[incoming_system:]
+    roles = _message_roles(incoming)[incoming_system:]
+    for index, (old, new) in enumerate(zip(body, rest)):
+        if old != new:
+            return {"index": index,
+                    "sent_role": (sent_roles[sent_system + index]
+                                  if sent_system + index < len(sent_roles) else None),
+                    "incoming_role": roles[index], "fields": ["hash"],
+                    "sent_hash": old[:12], "incoming_hash": new[:12]}
+    return {"index": min(len(body), len(rest)), "fields": ["length"],
+            "sent_len": len(body), "incoming_len": len(rest)}
+
+
+def _short_hash(value):
+    return hashlib.sha256(repr(value).encode()).hexdigest()[:16]
+
+
+def _diag(path, scope=None, session_id=None, incoming=None, sid=None, **extra):
+    """Per-turn path diagnostic: decision + hashes/counts only, never
+    transcript content. This is the proof trail for session churn."""
+    _LOG.info("opencode-bridge path=%s pid=%s scope_hash=%s "
+              "hermes_session_hash=%s opencode_session_hash=%s incoming=%s %s",
+              path, os.getpid(), _short_hash(scope), _short_hash(session_id),
+              _short_hash(sid), incoming,
+              " ".join(f"{k}={str(v).replace(chr(10), ' ').replace(chr(13), ' ')}"
+                       for k, v in extra.items()))
+
+
+def _binding_scope(cache_scope_id, session_id):
+    """Durable binding identity: (profile, cache_scope_id) normally.
+    Delegate siblings share one sub_ cache scope in Hermes, so those
+    must also key on the physical session_id or sibling transcripts
+    would collide in one OpenCode session. Session-only fallback when
+    Hermes sends no cache scope."""
+    cache_scope_id = str(cache_scope_id) if cache_scope_id else ""
+    session_id = str(session_id) if session_id else ""
+    if cache_scope_id.startswith("sub_"):
+        if not session_id:
+            return ""  # sibling scope without session id: stateless, never collide
+        return f"delegate:{len(cache_scope_id)}:{cache_scope_id}|{len(session_id)}:{session_id}"
+    if cache_scope_id:
+        # Keep legacy plain scope (durable workspace hash); escape only
+        # scopes that would collide with session:/delegate: constructions.
+        if cache_scope_id.startswith(("session:", "delegate:")):
+            return f"scope:{len(cache_scope_id)}:{cache_scope_id}"
+        return cache_scope_id
+    return f"session:{len(session_id)}:{session_id}" if session_id else ""
 
 
 def _hash_json(value):
@@ -280,29 +552,40 @@ def _hash_json(value):
 
 
 def render_delta(messages, tools=None, tool_choice=None):
-    """Delta prompt for a reused ACP session: contract/transcript already
-    live in the session; only new messages travel. Updated tool schemas
-    travel only when they changed; tool_choice is per-call."""
-    parts = ["Continue the same Hermes conversation. Remote tool protocol unchanged: "
-             "emit <hermes_tool_call> envelope as your ENTIRE final TEXT to request a Hermes tool, "
-             "with no reasoning/planning/narration text around it; native OpenCode tools stay blocked."]
+    """Delta prompt for a reused ACP session: only new messages,
+    structured JSON per message (labels unforgeable), protocol once
+    in seed. Tool turn = tool result row; user turn = user row."""
+    parts = []
     if tools is not None:
         parts.append("Updated remote Hermes tools (OpenAI function schemas):\n" + json.dumps(tools, ensure_ascii=False))
     if tool_choice is not None:
         parts.append("Remote tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
-    for message in messages or []:
-        role = str(message.get("role", "context"))
-        label = role.capitalize()
-        if role == "tool":
-            label += " result for " + str(message.get("tool_call_id", "unknown"))
-        content = render_content(message.get("content"))
-        if content:
-            parts.append(label + ":\n" + content)
-        if message.get("tool_calls"):
-            parts.append("Assistant's prior remote tool requests:\n" + json.dumps(message["tool_calls"], ensure_ascii=False))
+    parts.extend(_render_message(m) for m in messages or [])
     return "\n\n".join(parts)
 
 
+_ENVELOPE_RE = re.compile(
+    r"<hermes_tool_call>.*?</hermes_tool_call>", re.DOTALL)
+
+
+def _answer_matches(said, last_answer, assistant_row):
+    """Continuity proof for the first new assistant row. Exact match,
+    or the prose Hermes kept when it split a tool envelope out of the
+    raw answer (content=prose, tool_calls separate). Mere substring
+    ("OK" inside a different row) proves nothing and must diverge to
+    the safe candidate path instead of delta-ing the wrong session."""
+    raw = (last_answer or "").strip()
+    prose = _ENVELOPE_RE.sub("", raw).strip()
+    # Tool-call ids are not checked: Hermes may normalize/synthesize
+    # them, so they need not appear in the raw envelope. The exact
+    # prefix hashes already prove all prior rows; this row's prose
+    # (or emptiness beside tool_calls) is the remaining proof.
+    if not said:
+        return bool(assistant_row.get("tool_calls")) or not prose
+    return said == raw or said == prose
+
+
+# Some models emit DSML-style wrappers (e.g. <｜DSML｜invoke ...> JSON
 # Some models emit DSML-style wrappers (e.g. <｜DSML｜invoke ...> JSON
 # </｜DSML｜parameter>) instead of the Hermes envelope, or mangle the
 # closing tag. Repair only when a wrapper marker is present and the JSON
@@ -316,13 +599,13 @@ _CLOSING_JUNK = re.compile(
 def _decode_arguments(arguments):
     if isinstance(arguments, dict):
         return arguments
+    if arguments is None:
+        return {}
     if isinstance(arguments, str):
         text = arguments.strip()
-        try:
-            return json.loads(text)
-        except ValueError:
-            decoded, _ = json.JSONDecoder().raw_decode(text)
-            return decoded
+        if not text:
+            return {}
+        return json.loads(text)
     return arguments
 
 
@@ -338,9 +621,10 @@ def _repair_unescaped_arguments(text, body_start):
     if not key:
         return None
     head = segment[:key.start()]
+    names = re.findall(r'"name"\s*:\s*"([^"]+)"', head)
+    if len(names) != 1:
+        return None  # ambiguous/nested name keys: refuse repair
     name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
-    if not name:
-        return None
     type_match = re.search(r'"type"\s*:\s*"([^"]+)"', head)
     if type_match and type_match.group(1) != "function":
         return None
@@ -381,13 +665,16 @@ def parse_tool_calls(text, tools=None, tool_choice=None):
             for match in bodies:
                 candidate = cursor + match.start()
                 try:
-                    json.JSONDecoder().raw_decode(text[candidate:])
+                    _, consumed = json.JSONDecoder().raw_decode(text[candidate:])
+                    end_at = candidate + consumed
+                except ValueError:
+                    repaired = _repair_unescaped_arguments(text, candidate)
+                    end_at = repaired[1] if repaired else -1
+                # Body must reach the closing junk; an earlier complete
+                # object followed by another is prose/example, not call.
+                if end_at >= dsml_at - 2:
                     dsml_at = candidate
                     break
-                except ValueError:
-                    if _repair_unescaped_arguments(text, candidate) is not None:
-                        dsml_at = candidate
-                        break
             else:
                 if bodies:
                     dsml_at = cursor + bodies[-1].start()
@@ -397,6 +684,16 @@ def parse_tool_calls(text, tools=None, tool_choice=None):
             prose.append(text[cursor:])
             break
         start, kind = min(candidates)
+        if text[:start].count("```") % 2 == 1:
+            prose.append(text[cursor:])
+            break
+        line_start = text.rfind("\n", cursor, start) + 1
+        prefix = text[line_start:start]
+        if prefix.lstrip().startswith(">") or prefix.rstrip().endswith(('"', "'", "`")):
+            # Quoted/blockquoted example in prose, not a call: the
+            # contract requires the envelope as the entire response.
+            prose.append(text[cursor:])
+            break
         prose.append(text[cursor:start])
         if kind == "envelope":
             body_start = start + len(OPEN_TAG)
@@ -404,7 +701,7 @@ def parse_tool_calls(text, tools=None, tool_choice=None):
             body_start = start
         else:
             brace = text.find("{", start)
-            if brace < 0:
+            if brace < 0 or brace - start > 200:
                 raise ValueError("Incomplete remote tool-call envelope; no tool was dispatched")
             body_start = brace
         body_start += len(text[body_start:]) - len(text[body_start:].lstrip())
@@ -432,14 +729,26 @@ def parse_tool_calls(text, tools=None, tool_choice=None):
             # EOF right after complete JSON (truncated close) or DSML
             # wrapper: body validation below decides.
         function = body.get("function") if isinstance(body, dict) else None
+        if isinstance(function, dict) and "arguments" not in function:
+            for alias in ("parameters", "input"):
+                if alias in function:
+                    function = {**function, "arguments": function[alias]}
+                    break
+            else:
+                if isinstance(body, dict) and "arguments" in body:
+                    function = {**function, "arguments": body["arguments"]}
         if not isinstance(function, dict) and isinstance(body, dict) and isinstance(body.get("name"), str):
-            function = {"name": body["name"], "arguments": body.get("arguments", "{}")}
+            function = {"name": body["name"],
+                        "arguments": body.get("arguments", body.get("parameters", body.get("input", "{}")))}
         if (not isinstance(body, dict) or body.get("type") not in (None, "function")
                 or not isinstance(function, dict) or function.get("name") not in allowed):
             raise ValueError("Unadvertised or invalid remote tool call; no tool was dispatched")
         if tool_choice == "none":
             raise ValueError("Remote tool call violates tool_choice=none")
-        if isinstance(tool_choice, dict) and function["name"] != (tool_choice.get("function") or {}).get("name"):
+        if isinstance(tool_choice, dict) and function["name"] != (
+                (tool_choice.get("function") or {}).get("name")
+                if isinstance(tool_choice.get("function"), dict)
+                else tool_choice.get("function") or tool_choice.get("name")):
             raise ValueError("Remote tool call violates the selected function")
         try:
             decoded = _decode_arguments(function.get("arguments", "{}"))
@@ -457,10 +766,123 @@ def parse_tool_calls(text, tools=None, tool_choice=None):
     return calls, "\n".join(part.strip() for part in prose if part.strip())
 
 
+
+class _FairLock:
+    """FIFO lock with timeout/cancel-aware waits.
+
+    Tickets are reserved atomically with the caller's claim (under
+    _POOL_LOCK for pooled turns, under the create-lock registry for
+    creation), so arrival order -- not thread scheduling after a
+    lock is released -- decides who runs next. A plain Lock lets a
+    later same-scope turn overtake a resumed turn that was merely
+    descheduled between releasing the create lock and acquiring the
+    pooled lock, seeding a candidate from a transcript that does
+    not extend main yet. Waits honour the caller's deadline and
+    cancellation instead of queueing a stale turn indefinitely.
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._queue = deque()
+        self._owner = None
+        self._next = 0
+
+    def reserve(self):
+        with self._cond:
+            ticket = self._next
+            self._next += 1
+            self._queue.append(ticket)
+            return ticket
+
+    def cancel_ticket(self, ticket):
+        with self._cond:
+            try:
+                self._queue.remove(ticket)
+            except ValueError:
+                pass
+            self._cond.notify_all()
+
+    def wait(self, ticket, deadline=None, cancelled=None):
+        with self._cond:
+            while True:
+                if self._owner is None and self._queue \
+                        and self._queue[0] == ticket:
+                    self._queue.popleft()
+                    self._owner = ticket
+                    return True
+                if cancelled is not None and cancelled.is_set():
+                    self.cancel_ticket_locked(ticket)
+                    raise RuntimeError(
+                        "OpenCode ACP request was cancelled")
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.cancel_ticket_locked(ticket)
+                        raise TimeoutError(
+                            "OpenCode ACP timed out waiting for a "
+                            "session lock; no prompt was sent")
+                    self._cond.wait(min(0.05, remaining))
+                else:
+                    self._cond.wait(0.05 if cancelled is not None else None)
+
+    def cancel_ticket_locked(self, ticket):
+        try:
+            self._queue.remove(ticket)
+        except ValueError:
+            pass
+        self._cond.notify_all()
+
+    def acquire(self, timeout=None, cancelled=None):
+        ticket = self.reserve()
+        deadline = (time.monotonic() + timeout
+                    if timeout is not None else None)
+        return self.wait(ticket, deadline=deadline, cancelled=cancelled)
+
+    def release(self):
+        with self._cond:
+            self._owner = None
+            self._cond.notify_all()
+
+    def locked(self):
+        with self._cond:
+            return self._owner is not None
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
 class _Connection:
     """One opencode acp subprocess + one ACP session. Reusable across
-    prompts (pool) or one-shot (discovery/aux)."""
-    def __init__(self, client, timeout_seconds, workspace=None, owned_workspace=False):
+    prompts (pool) or one-shot (discovery/aux).
+
+    resume_sid reattaches to an existing ACP session (session/resume,
+    no history replay) instead of session/new, so a gateway restart
+    continues the same visible OpenCode conversation. delete_sids are
+    bridge-owned stale sessions (replaced/dead/expired) deleted on this
+    connection before prompting, so they do not accumulate in the GUI;
+    that flush is count/time bounded and unconfirmed sids are exposed
+    as undeleted_sids for the caller to pending-delete, never dropped.
+
+    Transport invariants (Hermes gateway threads + stdio subprocess):
+    - one active request at a time; each request is a generation.
+      Notifications arriving while idle, trailing a finished request,
+      or naming another sessionId are dropped, never queued stale
+      into the next prompt's answer.
+    - the inbox is item/byte bounded; the pump blocks (pipe
+      backpressure) rather than buffering without bound.
+    - sends run on a writer thread; the calling thread waits only
+      until its deadline/cancellation, so a full stdin pipe (child
+      not reading) cannot hang a Hermes thread. A send that times
+      out marks the connection dead: the frame may have partially
+      landed, so it must never be retried on this connection.
+    """
+    def __init__(self, client, timeout_seconds, workspace=None, owned_workspace=False,
+                 resume_sid=None, delete_sids=()):
         if client._cancelled.is_set():
             raise RuntimeError("OpenCode ACP request was cancelled")
         self.client = client
@@ -471,8 +893,29 @@ class _Connection:
         self.workspace = workspace or client.workspace
         self.owned_workspace = owned_workspace
         self.sid = None
+        self.resumed = False
+        self.resume_failed_sid = None
+        self.undeleted_sids = []
+        self.delete_failed_sids = []
+        self.pooled = False   # idle pooled conns survive client close
+        self.busy = False
         self.dead = False
         self._closed = False
+        self._teardown = False
+        self._close_lock = threading.Lock()
+        self._close_owner = None
+        self._request_lock = threading.Lock()
+        self._inbox_cond = threading.Condition()
+        self.inbox = deque()          # (generation, message, nbytes)
+        self._inbox_bytes = 0
+        self._active_gen = None
+        self._active_sid = None
+        self._next_gen = 0
+        self._dropped_idle = 0
+        self._send_queue = queue.Queue(maxsize=_SEND_QUEUE_MAX)
+        self._writer = None
+        self.readers = []
+        self.sequence = 0
         try:
             self.owner = ProcessTree(client.command, client.args, cwd=self.workspace, env=child_environment())
         except OSError as exc:
@@ -482,83 +925,313 @@ class _Connection:
         self.proc = self.owner.proc
         with client._lock:
             client._processes.add(self.owner)
+            client._connections.add(self)
             client.is_closed = False
-        self.inbox = queue.Queue()
-        self.sequence = 0
-        self.dead = False
-        def pump():
-            try:
-                while True:
-                    line = self.proc.stdout.readline(MAX_FRAME + 1)
-                    if not line:
-                        self.inbox.put(RuntimeError("OpenCode ACP exited before replying"))
-                        return
-                    if len(line) > MAX_FRAME:
-                        raise ValueError("OpenCode ACP response exceeded the frame limit")
-                    message = json.loads(line)
-                    if not isinstance(message, dict):
-                        raise ValueError("OpenCode ACP emitted a non-object frame")
-                    self.inbox.put(message)
-            except Exception as exc:
-                self.inbox.put(exc)
-        def discard_stderr():
-            while self.proc.stderr.read(4096):
-                pass
-        self.readers = [threading.Thread(target=pump, daemon=True),
-                        threading.Thread(target=discard_stderr, daemon=True)]
-        for reader in self.readers:
-            reader.start()
+        self._writer = threading.Thread(target=self._writer_loop, daemon=True)
+        self.readers = [threading.Thread(target=self._pump_loop, daemon=True),
+                        threading.Thread(target=self._stderr_loop, daemon=True)]
         try:
+            self._writer.start()
+            for reader in self.readers:
+                reader.start()
             self.request("initialize", {"protocolVersion": 1,
                     "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
                     "clientInfo": {"name": "hermes-opencode-bridge", "version": VERSION}}, timeout_seconds)
-            self.session = self.request("session/new", {"cwd": self.workspace, "mcpServers": []}, timeout_seconds)
-            if not isinstance(self.session.get("sessionId"), str) or not self.session["sessionId"]:
-                raise RuntimeError("OpenCode ACP did not return a session ID")
-            self.sid = self.session["sessionId"]
+            # Bounded flush of stale-session deletes: at most
+            # _FLUSH_MAX_PER_CALL sids and _FLUSH_BUDGET_SECONDS total
+            # (also capped by the caller's timeout), however many
+            # expired siblings accumulated. The rest are retained.
+            stale = list(dict.fromkeys(
+                s for s in delete_sids if s and s != resume_sid))
+            flush_deadline = time.monotonic() + min(
+                effective_timeout(timeout_seconds), _FLUSH_BUDGET_SECONDS)
+            for index, sid in enumerate(stale):
+                remaining = flush_deadline - time.monotonic()
+                if index >= _FLUSH_MAX_PER_CALL or remaining <= 0:
+                    self.undeleted_sids.extend(stale[index:])
+                    break
+                try:
+                    self.request("session/delete", {"sessionId": sid},
+                                 remaining)
+                except TimeoutError:
+                    self.undeleted_sids.append(sid)
+                    self.delete_failed_sids.append(sid)
+                    if self.proc.poll() is None:
+                        self.dead = False
+                except Exception as exc:
+                    if not _definitively_gone(exc):
+                        self.undeleted_sids.append(sid)
+                        self.delete_failed_sids.append(sid)
+            if resume_sid:
+                try:
+                    result = self.request("session/resume",
+                                          {"sessionId": resume_sid, "cwd": self.workspace, "mcpServers": []},
+                                          timeout_seconds)
+                    self.session = {"sessionId": resume_sid,
+                                    "configOptions": result.get("configOptions") or []}
+                    self.sid = resume_sid
+                    self.resumed = True
+                except Exception as exc:
+                    if not _definitively_gone(exc, unsupported_ok=True):
+                        # Transient (timeout/exit/cancel/DB lock/...):
+                        # session may be intact. Preserve the binding,
+                        # fail the turn for retry; never seed over it.
+                        raise _ResumeTransient(
+                            f"OpenCode ACP session/resume failed "
+                            f"transiently; binding preserved for retry: {exc}"
+                        ) from exc
+                    # Session gone or resume unsupported on this CLI.
+                    # Do NOT delete the old main yet: caller records it
+                    # as pending-delete and removes it only after the
+                    # replacement proves itself by extension/promotion.
+                    self.resume_failed_sid = resume_sid
+            if not self.sid:
+                self.session = self.request("session/new", {"cwd": self.workspace, "mcpServers": []}, timeout_seconds)
+                if not isinstance(self.session.get("sessionId"), str) or not self.session["sessionId"]:
+                    raise RuntimeError("OpenCode ACP did not return a session ID")
+                self.sid = self.session["sessionId"]
         except BaseException:
             self.close()
             raise
 
-    def send(self, message):
+    # -- transport threads -------------------------------------------------
+    def _writer_loop(self):
+        while True:
+            item = self._send_queue.get()
+            if item is None:
+                return
+            wire, done, state = item
+            if state.get("cancelled"):
+                done.set()
+                continue
+            try:
+                self.proc.stdin.write(wire + "\n")
+                self.proc.stdin.flush()
+            except BaseException as exc:  # noqa: BLE001 - reported to sender
+                state["error"] = exc
+                self.dead = True
+            finally:
+                done.set()
+
+    def _stderr_loop(self):
+        try:
+            while self.proc.stderr.read(4096):
+                pass
+        except Exception:
+            pass
+
+    def _inbox_full_locked(self, size):
+        return (len(self.inbox) >= _INBOX_MAX_ITEMS
+                or (self.inbox
+                    and self._inbox_bytes + size > _INBOX_MAX_BYTES))
+
+    def _deliver(self, message, size):
+        """Route one inbound frame. Returns a server request that must
+        be answered while idle, else None. Idle notifications and
+        other-session updates are dropped, not queued stale."""
+        with self._inbox_cond:
+            gen = self._active_gen
+            if gen is None or self._teardown:
+                self._dropped_idle += 1
+                if (isinstance(message.get("method"), str)
+                        and "id" in message and not self._teardown):
+                    return message
+                return None
+            if message.get("method") == "session/update" \
+                    and self._active_sid:
+                params = message.get("params")
+                sid = params.get("sessionId") if isinstance(params, dict) else None
+                if isinstance(sid, str) and sid and sid != self._active_sid:
+                    self._dropped_idle += 1
+                    return None
+            while self._inbox_full_locked(size) \
+                    and self._active_gen == gen and not self._teardown:
+                self._inbox_cond.wait(0.1)
+            if self._active_gen != gen or self._teardown:
+                self._dropped_idle += 1
+                return None
+            self.inbox.append((gen, message, size))
+            self._inbox_bytes += size
+            self._inbox_cond.notify_all()
+            return None
+
+    def _deliver_terminal(self, exc):
+        with self._inbox_cond:
+            self.dead = True
+            gen = self._active_gen
+            if gen is not None and not self._teardown:
+                while self._inbox_full_locked(0) \
+                        and self._active_gen == gen \
+                        and not self._teardown:
+                    self._inbox_cond.wait(0.1)
+                if self._active_gen == gen and not self._teardown:
+                    self.inbox.append((gen, exc, 0))
+            self._inbox_cond.notify_all()
+
+    def _pump_loop(self):
+        try:
+            while True:
+                line = self.proc.stdout.readline(MAX_FRAME + 1)
+                if not line:
+                    raise RuntimeError("OpenCode ACP exited before replying")
+                if len(line) > MAX_FRAME:
+                    raise ValueError("OpenCode ACP response exceeded the frame limit")
+                message = json.loads(line)
+                if not isinstance(message, dict):
+                    raise ValueError("OpenCode ACP emitted a non-object frame")
+                idle_request = self._deliver(message, len(line))
+                if idle_request is not None:
+                    # A server request (permission/fs/terminal) while
+                    # idle still gets its refusal promptly instead of
+                    # sitting stale in a queue; a failed refusal means
+                    # the child is wedged, so mark the conn dead.
+                    try:
+                        OpenCodeBridgeClient._server_message(
+                            idle_request,
+                            lambda m: self.send(
+                                m, deadline=time.monotonic() + 3),
+                            None, None)
+                    except Exception:
+                        self.dead = True
+        except BaseException as exc:  # noqa: BLE001 - terminal for conn
+            self._deliver_terminal(exc)
+
+    def send(self, message, deadline=None):
+        """Write one frame, waiting at most until deadline/cancel.
+
+        The actual pipe write runs on the writer thread: a child
+        that stops reading stdin fills the pipe and would otherwise
+        block the Hermes thread forever, past timeout and cancel.
+        On timeout/cancel the connection is marked dead -- the frame
+        may be partially written and must not be replayed here."""
         if self.client._cancelled.is_set():
             raise RuntimeError("OpenCode ACP request was cancelled")
         wire = json.dumps(message, ensure_ascii=False)
         if len(wire.encode("utf-8")) > MAX_FRAME:
             raise ValueError("OpenCode ACP request exceeded the frame limit")
-        self.proc.stdin.write(wire + "\n")
-        self.proc.stdin.flush()
+        if self.dead or self._teardown:
+            raise RuntimeError("OpenCode ACP exited before replying")
+        if deadline is None:
+            deadline = time.monotonic() + 10.0
+        done = threading.Event()
+        state = {}
+        item = (wire, done, state)
+        while True:
+            try:
+                self._send_queue.put_nowait(item)
+                break
+            except queue.Full:
+                self._send_wait(deadline, state)
+        while not done.wait(0.05):
+            self._send_wait(deadline, state)
+        error = state.get("error")
+        if error is not None:
+            self.dead = True
+            if self.client._cancelled.is_set():
+                raise RuntimeError(
+                    "OpenCode ACP request was cancelled") from error
+            raise error
+
+    def _send_wait(self, deadline, state):
+        if self.client._cancelled.is_set():
+            state["cancelled"] = True
+            self.dead = True
+            raise RuntimeError("OpenCode ACP request was cancelled")
+        if time.monotonic() >= deadline:
+            state["cancelled"] = True
+            self.dead = True
+            raise TimeoutError(
+                "OpenCode ACP timed out writing to the subprocess; "
+                "connection marked dead")
 
     def request(self, method, params, timeout_seconds, *, text_parts=None, reasoning_parts=None):
-        if self.dead or self.proc.poll() is not None:
-            self.dead = True
-            raise RuntimeError("OpenCode ACP exited before replying")
         deadline = time.monotonic() + effective_timeout(timeout_seconds)
-        self.sequence += 1
-        rid = self.sequence
-        self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        while time.monotonic() < deadline:
+        # Single-flight: concurrent requests on one connection would
+        # race sequence numbers and steal each other's updates.
+        while not self._request_lock.acquire(timeout=0.05):
             if self.client._cancelled.is_set():
                 raise RuntimeError("OpenCode ACP request was cancelled")
-            try:
-                message = self.inbox.get(timeout=min(0.1, max(0.001, deadline - time.monotonic())))
-            except queue.Empty:
-                continue
-            if isinstance(message, BaseException):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"OpenCode ACP timed out during {method}; "
+                    "connection busy with another request")
+        gen = None
+        try:
+            if self.dead or self.proc.poll() is not None:
                 self.dead = True
-                raise RuntimeError(str(message)) from message
-            if isinstance(message.get("method"), str):
-                OpenCodeBridgeClient._server_message(message, self.send, text_parts, reasoning_parts)
-                continue
-            if message.get("id") != rid:
-                continue
-            if "error" in message:
-                error = message.get("error") or {}
-                code = error.get("code", "unknown")
-                detail = _sanitize_vendor_error(error)
-                raise RuntimeError(f"OpenCode ACP {method} failed (code {code})" + (f": {detail}" if detail else ""))
-            return message.get("result") or {}
-        raise TimeoutError(f"OpenCode ACP timed out during {method}")
+                raise RuntimeError("OpenCode ACP exited before replying")
+            if self.client._cancelled.is_set():
+                raise RuntimeError("OpenCode ACP request was cancelled")
+            sid = params.get("sessionId") if isinstance(params, dict) else None
+            with self._inbox_cond:
+                self._next_gen += 1
+                gen = self._next_gen
+                self._active_gen = gen
+                self._active_sid = sid if isinstance(sid, str) and sid else None
+                # Anything still queued belongs to a finished
+                # generation: stale by construction, drop it.
+                self.inbox.clear()
+                self._inbox_bytes = 0
+                self._inbox_cond.notify_all()
+            self.sequence += 1
+            rid = self.sequence
+            self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
+                      deadline=deadline)
+            while True:
+                if self.client._cancelled.is_set():
+                    raise RuntimeError("OpenCode ACP request was cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.dead = True
+                    raise TimeoutError(f"OpenCode ACP timed out during {method}; connection marked dead")
+                message = None
+                with self._inbox_cond:
+                    while self.inbox and self.inbox[0][0] != gen:
+                        self._inbox_bytes -= self.inbox.popleft()[2]
+                    if self.inbox:
+                        _, message, size = self.inbox.popleft()
+                        self._inbox_bytes -= size
+                        self._inbox_cond.notify_all()
+                    else:
+                        self._inbox_cond.wait(min(0.1, remaining))
+                if message is None:
+                    continue
+                if isinstance(message, BaseException):
+                    self.dead = True
+                    raise RuntimeError(str(message)) from message
+                if isinstance(message.get("method"), str):
+                    OpenCodeBridgeClient._server_message(
+                        message,
+                        lambda m: self.send(m, deadline=deadline),
+                        text_parts, reasoning_parts,
+                        expected_sid=self._active_sid)
+                    continue
+                if message.get("id") != rid:
+                    continue
+                if "error" in message:
+                    error = message.get("error") if isinstance(message.get("error"), dict) else {}
+                    code = error.get("code", "unknown")
+                    detail = _sanitize_vendor_error(error)
+                    raise _AcpRpcError(method, code, detail)
+                result = message.get("result") or {}
+                if not isinstance(result, dict):
+                    self.dead = True
+                    raise RuntimeError(f"OpenCode ACP {method} returned malformed result")
+                return result
+        finally:
+            if gen is not None:
+                with self._inbox_cond:
+                    if self._active_gen == gen:
+                        self._active_gen = None
+                        self._active_sid = None
+                    # Trailing frames of this generation are stale
+                    # for every later request: drop, never replay.
+                    kept = deque(item for item in self.inbox
+                                 if item[0] != gen)
+                    self.inbox = kept
+                    self._inbox_bytes = sum(item[2] for item in kept)
+                    self._inbox_cond.notify_all()
+            self._request_lock.release()
 
     def _cleanup_workspace(self):
         if getattr(self, "owned_workspace", False):
@@ -574,39 +1247,129 @@ class _Connection:
                 parent = os.path.dirname(parent)
             self.owned_workspace = False
 
-    def close(self):
-        if getattr(self, "_closed", False):
-            return
-        self._closed = True
-        # Delete the ACP session so bridge chats do not accumulate in
-        # OpenCode's GUI/database. Best-effort: a dead/cancelled process
-        # cannot answer, and cleanup must never mask the real result.
-        if getattr(self, "sid", None) and not self.dead and self.proc.poll() is None:
-            for method in ("session/close", "session/delete"):
-                try:
-                    self.request(method, {"sessionId": self.sid}, 3)
-                except Exception:
-                    pass
-        self.dead = True
+    def close(self, delete_session=True, remove_workspace=True):
+        """Stop the subprocess. Returns True only when no session
+        deletion was requested or session/delete was confirmed, so
+        callers can pending-delete an unconfirmed sid for a later
+        retry instead of silently orphaning it.
+
+        Every teardown step is finally-protected and isolated: one
+        step raising (owner.stop, a stream, even a BaseException
+        from the delete request) must not skip killing the process,
+        joining threads, removing the workspace, or unregistering
+        from the client -- each leak compounds in a long-lived
+        gateway. A first BaseException is re-raised only after
+        teardown completes, so cleanup never masks it and it never
+        prevents cleanup."""
+        if getattr(self, "_close_owner", None) == threading.get_ident():
+            return False
+        if not self._close_lock.acquire(timeout=10):
+            return False
         try:
-            self.owner.stop()
-            self.owner.close()
+            if getattr(self, "_closed", False):
+                return False
+            self._closed = True
+            self._close_owner = threading.get_ident()
+            deleted = not delete_session or not getattr(self, "sid", None)
+            failures = []
+
+            def attempt(fn):
+                try:
+                    return fn()
+                except BaseException as exc:  # noqa: BLE001
+                    failures.append(exc)
+                    return None
+
+            # Delete the ACP session so bridge chats do not accumulate
+            # in OpenCode's GUI/database. Best-effort: a dead/cancelled
+            # process cannot answer. Pooled reap/eviction passes
+            # delete_session=False: only the subprocess stops, the
+            # session+workspace state stay resumable.
             try:
-                self.proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.owner.stop(force=True)
-                self.proc.wait(timeout=2)
-            for reader in self.readers:
-                reader.join(timeout=1)
-            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-                stream.close()
-        except Exception:
-            pass
-        self._cleanup_workspace()
-        with self.client._lock:
-            self.client._processes.discard(self.owner)
-            if not self.client._processes:
-                self.client.is_closed = True
+                if delete_session and getattr(self, "sid", None) \
+                        and not self.dead and self.proc.poll() is None:
+                    for method in ("session/close", "session/delete"):
+                        try:
+                            self.request(method, {"sessionId": self.sid}, 3)
+                            if method == "session/delete":
+                                deleted = True
+                        except Exception as exc:
+                            if method == "session/delete" and _definitively_gone(exc):
+                                deleted = True
+            except BaseException as exc:  # noqa: BLE001
+                failures.append(exc)
+            finally:
+                self.dead = True
+                self._teardown = True
+                with self._inbox_cond:
+                    self._inbox_cond.notify_all()
+                attempt(lambda: self.owner.stop())
+                attempt(lambda: self.owner.close())
+                def wait_proc():
+                    try:
+                        self.proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        attempt(lambda: self.owner.stop(force=True))
+                        attempt(lambda: self.proc.kill())
+                        self.proc.wait(timeout=2)
+                attempt(wait_proc)
+                # Wake the writer; a writer blocked on a full pipe
+                # gets EPIPE once the process above is dead. Pending
+                # frames are cancelled first so the sentinel is not
+                # queued behind a full send queue.
+                def wake_writer():
+                    while True:
+                        try:
+                            item = self._send_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if item is not None:
+                            item[2]["cancelled"] = True
+                            item[1].set()
+                    self._send_queue.put_nowait(None)
+                if self._writer is not None and self._writer.is_alive():
+                    attempt(wake_writer)
+                threads = [t for t in [*self.readers, self._writer]
+                           if t is not None
+                           and t is not threading.current_thread()]
+                for thread in threads:
+                    attempt(lambda t=thread: t.join(timeout=1))
+                # Closing a stream another thread is blocked reading/
+                # writing can itself block; only close streams whose
+                # thread finished (daemon threads + dead process
+                # release the rest).
+                pump, stderr = (self.readers + [None, None])[:2]
+                streams = ((self.proc.stdin, self._writer),
+                           (self.proc.stdout, pump),
+                           (self.proc.stderr, stderr))
+                for stream, thread in streams:
+                    if thread is None or not thread.is_alive():
+                        attempt(stream.close)
+                if remove_workspace:
+                    attempt(self._cleanup_workspace)
+                def unregister():
+                    with self.client._lock:
+                        self.client._processes.discard(self.owner)
+                        self.client._connections.discard(self)
+                        if not self.client._processes:
+                            self.client.is_closed = True
+                attempt(unregister)
+            for exc in failures:
+                if not isinstance(exc, Exception):
+                    raise exc
+            if delete_session and getattr(self, "sid", None) and not deleted:
+                _LOG.warning("opencode-bridge session delete unconfirmed "
+                             "session_hash=%s", _short_hash(self.sid))
+            return deleted
+        finally:
+            self._close_owner = None
+            self._close_lock.release()
+
+
+class _StatelessFork(Exception):
+    """Fork request with no resumed binding: unwind pooled creation
+    (releasing the create lock) and run stateless instead of seeding
+    or polluting a pooled main session."""
 
 
 _FORK_SIGNATURES = (
@@ -619,11 +1382,14 @@ _FORK_SIGNATURES = (
 def _is_fork_request(messages):
     """Hermes cache-parity fork (bg-review/btw/refine): same scope/tools,
     snapshot + signature prompt. Must fork, never pollute main session."""
-    for message in messages:
+    # Only the LAST user message can be the fork prompt, and Hermes
+    # fork prompts START with the signature. A signature quoted,
+    # pasted or asked about mid-message is a normal main turn:
+    # substring matching forked it away and left main stale.
+    for message in reversed(messages or []):
         if message.get("role") == "user":
-            text = render_content(message.get("content"))
-            if any(sig in text for sig in _FORK_SIGNATURES):
-                return True
+            text = render_content(message.get("content")).lstrip()
+            return any(text.startswith(sig) for sig in _FORK_SIGNATURES)
     return False
 
 
@@ -632,10 +1398,242 @@ class _Pooled:
         self.conn, self.model, self.effort = conn, model, effort
         self.tools_hash = tools_hash
         self.busy = False
-        self.lock = threading.Lock()
+        # Claims are taken under _POOL_LOCK at retrieval/creation,
+        # before pooled.lock is held: reap and dead-pool eviction must
+        # skip an entry a caller has claimed or is queued on, not only
+        # one already mid-prompt (busy).
+        self.claims = 0
+        # A resumed session's live mode/model/effort is unconfirmed
+        # (state may be stale or model missing): force _configure on
+        # the first prompt after resume instead of trusting state.
+        self.needs_configure = False
+        self.candidate_needs_configure = False
+        self.lock = _FairLock()
         self.sent = []          # canonical messages already in session
+        self.sent_hashes = []
+        self.sent_roles = []
         self.last_answer = ""
         self.last_used = time.monotonic()
+        self.hermes_session_id = ""
+        self.scope = ""
+        # Divergent transcript seen once (undo/compress/edit) lives in
+        # a RETAINED candidate session seeded with that transcript:
+        # if the next call extends it, candidate is promoted to main
+        # and old main deleted once; if main extends instead,
+        # candidate drops. Never a deleted stateless guess.
+        self.candidate_conn = None
+        self.candidate_sent = []
+        self.candidate_hashes = []
+        self.candidate_roles = []
+        self.candidate_answer = ""
+        self.candidate_model = None
+        self.candidate_effort = None
+        self.candidate_tools_hash = ""
+        self.candidate_state = None  # persisted candidate, not yet resumed
+        self.pending_delete_sids = []
+        self.pending_system = []  # system update owed after resume
+        # Prompt dispatched but failed: the session may already hold
+        # that turn, so its fingerprint no longer proves what a delta
+        # would duplicate. Uncertain sessions are never delta/fork
+        # targets again; recovery is a full candidate seed.
+        self.uncertain = False
+        self.candidate_uncertain = False
+
+    def set_sent(self, incoming, answer):
+        self.sent = list(incoming)
+        self.sent_hashes = _message_hashes(incoming)
+        self.sent_roles = _message_roles(incoming)
+        self.last_answer = answer
+
+    def set_candidate(self, conn, incoming, answer, model, effort, tools_hash):
+        self.candidate_conn = conn
+        self.candidate_sent = list(incoming)
+        self.candidate_hashes = _message_hashes(incoming)
+        self.candidate_roles = _message_roles(incoming)
+        self.candidate_answer = answer
+        self.candidate_model, self.candidate_effort = model, effort
+        self.candidate_tools_hash = tools_hash
+        self.candidate_state = None
+        self.candidate_needs_configure = False
+        self.candidate_uncertain = False
+
+    def clear_candidate(self):
+        self.candidate_conn = None
+        self.candidate_sent, self.candidate_hashes = [], []
+        self.candidate_roles, self.candidate_answer = [], ""
+        self.candidate_model = self.candidate_effort = None
+        self.candidate_tools_hash = ""
+        self.candidate_state = None
+        self.candidate_needs_configure = False
+        self.candidate_uncertain = False
+
+
+_STATE_FILE = "bridge-session.json"
+_STATE_TTL_SECONDS = 30 * 24 * 3600.0
+
+
+_HASH_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _valid_hashes_roles(hashes, roles):
+    # Empty hashes are invalid, not "nothing sent": resuming with an
+    # empty fingerprint would delta-prompt the whole transcript into
+    # a session that may already contain it.
+    return (isinstance(hashes, list) and bool(hashes)
+            and all(isinstance(h, str) and _HASH_RE.fullmatch(h)
+                    for h in hashes)
+            and isinstance(roles, list) and len(roles) == len(hashes)
+            and all(role is None or (isinstance(role, str) and role)
+                    for role in roles))
+
+
+def _valid_optional_str(value):
+    return value is None or isinstance(value, str)
+
+
+def _valid_candidate(candidate, main_sid):
+    if candidate is None:
+        return True
+    if not isinstance(candidate, dict):
+        return False
+    sid = candidate.get("sessionId")
+    if "uncertain" in candidate and not isinstance(candidate["uncertain"], bool):
+        return False
+    return (isinstance(sid, str) and bool(sid) and sid != main_sid
+            and _valid_hashes_roles(candidate.get("sentHashes"),
+                                    candidate.get("sentRoles"))
+            and isinstance(candidate.get("lastAnswer"), str)
+            and _valid_optional_str(candidate.get("model"))
+            and _valid_optional_str(candidate.get("effort"))
+            and _valid_optional_str(candidate.get("toolsHash")))
+
+
+def _read_state(workspace):
+    """Persisted binding, or None when absent/corrupt. Every field a
+    later turn trusts is type-checked here: a malformed fingerprint,
+    pending-delete list, answer, or candidate must fall back to a
+    fresh seed, never crash mid-turn or delete the wrong sessions.
+    model/effort may be missing (older state): that is valid, and the
+    caller must not assume the requested model is already in force."""
+    try:
+        with open(os.path.join(workspace, _STATE_FILE), encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    sid = state.get("sessionId")
+    if not isinstance(sid, str) or not sid:
+        return None
+    if not _valid_hashes_roles(state.get("sentHashes"),
+                               state.get("sentRoles")):
+        return None
+    if not isinstance(state.get("lastAnswer"), str):
+        return None
+    for field in ("model", "effort", "toolsHash",
+                  "hermesSessionId", "scopeHash"):
+        if not _valid_optional_str(state.get(field)):
+            return None
+    if "v" in state and (not isinstance(state["v"], int)
+                         or isinstance(state["v"], bool)):
+        return None
+    if "uncertain" in state and not isinstance(state["uncertain"], bool):
+        return None
+    pending = state.get("pendingDeleteSids", [])
+    if (not isinstance(pending, list)
+            or not all(isinstance(item, str) and item for item in pending)):
+        return None
+    candidate = state.get("candidate")
+    if not _valid_candidate(candidate, sid):
+        return None
+    # Pending deletes must never name the live main/candidate: a
+    # flush would delete the session the binding still points at.
+    live = {sid}
+    if isinstance(candidate, dict):
+        live.add(candidate["sessionId"])
+    if live.intersection(pending):
+        return None
+    return state
+
+
+def _write_state(pooled):
+    """Persist durable binding (profile workspace + cache scope) so a
+    gateway restart/reap/client-close resumes the same ACP session
+    with a delta instead of session/new orphaning the old visible
+    conversation. Hashes/roles/ids are stored, plus the last
+    assistant answer in plaintext (main and candidate) for the
+    answer-match proof — never the full transcript. The file is
+    written 0600 for that reason. Candidate + pending-delete state
+    persist too, so compression proof survives a restart between
+    candidate and promotion."""
+    state = {
+        "v": 2,
+        "sessionId": pooled.conn.sid,
+        "sentHashes": pooled.sent_hashes or _message_hashes(pooled.sent),
+        "sentRoles": pooled.sent_roles or _message_roles(pooled.sent),
+        "lastAnswer": pooled.last_answer,
+        "model": pooled.model,
+        "effort": pooled.effort,
+        "toolsHash": pooled.tools_hash,
+        "hermesSessionId": pooled.hermes_session_id,
+        "scopeHash": _short_hash(pooled.scope),
+        "pendingDeleteSids": list(pooled.pending_delete_sids),
+        "uncertain": bool(getattr(pooled, "uncertain", False)),
+        "candidate": None,
+    }
+    candidate_sid = (pooled.candidate_conn.sid if pooled.candidate_conn
+                     else (pooled.candidate_state or {}).get("sessionId"))
+    if candidate_sid:
+        state["candidate"] = {
+            "sessionId": candidate_sid,
+            "sentHashes": pooled.candidate_hashes,
+            "sentRoles": pooled.candidate_roles,
+            "lastAnswer": pooled.candidate_answer,
+            "model": pooled.candidate_model,
+            "effort": pooled.candidate_effort,
+            "toolsHash": pooled.candidate_tools_hash,
+            "uncertain": bool(getattr(pooled, "candidate_uncertain", False)),
+        }
+    path = os.path.join(pooled.conn.workspace, _STATE_FILE)
+    # Unique tmp: a gateway and a CLI worker for the same scope must
+    # not interleave writes into one shared tmp file.
+    tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        # 0600 from creation (lastAnswer is plaintext).
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+            fh.flush()
+            os.fsync(fh.fileno())  # durable before replace, not just buffered
+        os.replace(tmp, path)
+        if os.name == "posix":
+            # Fsync the directory so the rename itself survives a crash;
+            # without it the old binding can reappear after promotion
+            # already deleted the session it points at.
+            dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        return True
+    except OSError as exc:
+        # Visible, never silent: callers gate session deletion on this
+        # result, and a stale binding must be diagnosable from logs.
+        # Still not raised: failing a completed prompt would make
+        # Hermes retry and duplicate the turn.
+        _LOG.warning("opencode-bridge state write failed errno=%s "
+                     "session_hash=%s", exc.errno,
+                     _short_hash(pooled.conn.sid))
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
 
 
 # Module-global: Hermes creates a fresh client per request (shared=False),
@@ -647,34 +1645,204 @@ class _Pooled:
 # and run on an ACP session/fork, never delta-appended to main.
 _POOL = {}
 _POOL_LOCK = threading.Lock()
+_POOL_COND = threading.Condition(_POOL_LOCK)
 _POOL_MAX = 8
 _POOL_IDLE_SECONDS = 1800.0
+# Admission: keys with a creation in flight reserve a pool slot
+# before spawning, so concurrent distinct conversations cannot
+# overshoot _POOL_MAX subprocesses while the pool looks under-full.
+_POOL_RESERVATIONS = set()
+_POOL_ADMISSION = deque()   # FIFO tickets (lists) waiting for a slot
+# Keys whose popped entry is still being torn down outside the pool
+# lock: a same-key creator must wait for teardown, never resume a
+# session whose old subprocess is still stopping.
+_POOL_TEARDOWN = {}
 
 
-def _pool_reap_locked(now=None):
-    # Never close a session mid-prompt/fork: busy entries are skipped
-    # even when idle-expired or over capacity (last_used is set at
-    # prompt start, so a long prompt must not look idle).
+def _entry_busy(entry):
+    return bool(getattr(entry, "busy", False)
+                or getattr(entry, "claims", 0))
+
+
+def _pop_entry_locked(key):
+    """Pop a pool entry and register its teardown. Caller holds
+    _POOL_LOCK; the actual close happens in _close_victims after
+    the lock is released (close waits on process exit/thread joins
+    and must never stall every gateway thread behind _POOL_LOCK)."""
+    entry = _POOL.pop(key)
+    _POOL_TEARDOWN[key] = threading.Event()
+    _POOL_COND.notify_all()
+    return (key, entry)
+
+
+def _pool_reap_locked(now=None, exclude=None, make_room=False):
+    """Collect reap/eviction victims; caller holds _POOL_LOCK and
+    must _close_victims() them after releasing it.
+
+    Never close a session mid-prompt/fork or claimed by a caller
+    that retrieved/just created it but has not set busy yet: busy
+    and claimed entries are skipped even when idle-expired or over
+    capacity (last_used is set at prompt start, so a long prompt
+    must not look idle). exclude protects a just-inserted entry
+    from its own insertion reap. make_room also evicts the oldest
+    idle entry when the pool is merely full, for admission."""
     now = now or time.monotonic()
+    victims = []
+    # Reap/evict stops only the subprocess: session + workspace state
+    # stay on disk and the next call resumes the same conversation
+    # (session/resume + delta) instead of deleting it and starting a
+    # new visible chat. Expired state is pruned on pooled creation.
     for key in [k for k, v in _POOL.items()
-                if not v.busy and now - v.last_used > _POOL_IDLE_SECONDS]:
-        _POOL.pop(key).conn.close()
-    while len(_POOL) > _POOL_MAX:
-        idle = [k for k, v in _POOL.items() if not v.busy]
+                if v is not exclude and not _entry_busy(v)
+                and now - v.last_used > _POOL_IDLE_SECONDS]:
+        victims.append(_pop_entry_locked(key))
+    limit = _POOL_MAX - 1 if make_room else _POOL_MAX
+    while len(_POOL) + len(_POOL_RESERVATIONS) > limit:
+        idle = [k for k, v in _POOL.items()
+                if v is not exclude and not _entry_busy(v)]
         if not idle:
             break
         oldest = min(idle, key=lambda k: _POOL[k].last_used)
-        _POOL.pop(oldest).conn.close()
+        victims.append(_pop_entry_locked(oldest))
+    return victims
+
+
+def _close_victims(victims):
+    """Tear down popped entries outside _POOL_LOCK. Every victim is
+    attempted and its teardown registration cleared even if a close
+    raises, so same-key creators are never wedged waiting."""
+    failures = []
+    for key, entry in victims or []:
+        try:
+            for conn in (entry.conn, entry.candidate_conn):
+                if conn is not None:
+                    try:
+                        conn.close(delete_session=False,
+                                   remove_workspace=False)
+                    except BaseException as exc:  # noqa: BLE001
+                        failures.append(exc)
+        finally:
+            with _POOL_COND:
+                event = _POOL_TEARDOWN.pop(key, None)
+                if event is not None:
+                    event.set()
+                _POOL_COND.notify_all()
+    for exc in failures:
+        if not isinstance(exc, Exception):
+            raise exc
+
+
+def _pool_reap(now=None, exclude=None):
+    with _POOL_LOCK:
+        victims = _pool_reap_locked(now=now, exclude=exclude)
+    _close_victims(victims)
+
+
+def _wait_teardown(key, deadline, cancelled):
+    """Wait until no popped entry for key is mid-teardown."""
+    while True:
+        with _POOL_LOCK:
+            event = _POOL_TEARDOWN.get(key)
+        if event is None:
+            return
+        if cancelled is not None and cancelled.is_set():
+            raise RuntimeError("OpenCode ACP request was cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                "OpenCode ACP timed out waiting for the previous "
+                "session subprocess to stop; no prompt was sent")
+        event.wait(min(0.05, remaining))
+
+
+def _pool_admit(key, deadline, cancelled):
+    """Reserve a pool slot for a creation, FIFO, bounded by the
+    caller's deadline/cancellation. Evicts oldest idle (resumable)
+    entries to make room; waits while every entry is busy/claimed
+    instead of spawning past _POOL_MAX. Returns with the slot in
+    _POOL_RESERVATIONS; caller converts it on insertion or releases
+    it on failure."""
+    ticket = [key]
+    with _POOL_LOCK:
+        _POOL_ADMISSION.append(ticket)
+    try:
+        while True:
+            victims = []
+            with _POOL_COND:
+                while True:
+                    if cancelled is not None and cancelled.is_set():
+                        raise RuntimeError(
+                            "OpenCode ACP request was cancelled")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "OpenCode ACP pool is full of active "
+                            "conversations; timed out waiting for a "
+                            "slot, no prompt was sent")
+                    if _POOL_ADMISSION and _POOL_ADMISSION[0] is ticket:
+                        victims = _pool_reap_locked(make_room=True)
+                        if len(_POOL) + len(_POOL_RESERVATIONS) \
+                                < _POOL_MAX:
+                            _POOL_RESERVATIONS.add(key)
+                            _POOL_ADMISSION.popleft()
+                            _POOL_COND.notify_all()
+                            break
+                        if victims:
+                            break
+                    _POOL_COND.wait(0.05)
+            _close_victims(victims)
+            with _POOL_LOCK:
+                if key in _POOL_RESERVATIONS:
+                    return
+    except BaseException:
+        with _POOL_COND:
+            try:
+                _POOL_ADMISSION.remove(ticket)
+            except ValueError:
+                pass
+            _POOL_COND.notify_all()
+        raise
+
+
+def _pool_release_reservation(key):
+    with _POOL_COND:
+        _POOL_RESERVATIONS.discard(key)
+        _POOL_COND.notify_all()
 
 
 # Per-key creation locks: concurrent first calls for one conversation
 # must not both spawn sessions/workspaces (sibling suffix dirs).
-_CREATE_LOCKS = {}
+# Refcounted FIFO locks: the registry entry is deleted when the
+# last holder/waiter leaves, so distinct scopes over a long-lived
+# gateway do not leak a lock (and the scope string) per conversation
+# forever. Waiters hold a reference from reservation, so an entry
+# can never be deleted under a queued waiter.
+_CREATE_LOCKS = {}   # key -> [_FairLock, refcount]
 
 
-def _create_lock(key):
+def _create_lock_reserve(key):
     with _POOL_LOCK:
-        return _CREATE_LOCKS.setdefault(key, threading.Lock())
+        entry = _CREATE_LOCKS.setdefault(key, [_FairLock(), 0])
+        entry[1] += 1
+        return entry[0], entry[0].reserve()
+
+
+def _create_lock_unref(key, lock):
+    with _POOL_LOCK:
+        entry = _CREATE_LOCKS.get(key)
+        if entry is not None and entry[0] is lock:
+            entry[1] -= 1
+            if entry[1] <= 0:
+                del _CREATE_LOCKS[key]
+
+
+def _create_lock_release(key, lock):
+    lock.release()
+    _create_lock_unref(key, lock)
+
+
+def _create_lock_abandon(key, lock, ticket):
+    lock.cancel_ticket(ticket)
+    _create_lock_unref(key, lock)
 
 
 class OpenCodeBridgeClient:
@@ -691,17 +1859,45 @@ class OpenCodeBridgeClient:
         self._cancelled = threading.Event()
         self._lock = threading.Lock()
         self._processes = set()
+        self._connections = set()
+        self._max_tokens = None
+        self._last_stop_reason = None
 
     def cancel(self):
         self._cancelled.set()
         self.is_closed = True
         with self._lock:
+            connections = tuple(self._connections)
             processes = tuple(self._processes)
+        # An IDLE pooled connection is owned by the pool, not by the
+        # client instance that created it: Hermes closing/replacing a
+        # client between user messages must not kill the pooled ACP
+        # subprocess (that spawned a new visible conversation per
+        # message, no gateway restart involved). A BUSY pooled prompt
+        # still cancels; ownership transfers to the next client.
+        pooled_owners = {conn.owner for conn in connections
+                         if conn.pooled and not conn.busy}
         for owner in processes:
-            owner.stop()  # no waiting or closing another thread's descriptors
+            if owner not in pooled_owners:
+                try:
+                    owner.stop()  # no waiting or closing another thread's descriptors
+                except Exception:
+                    pass
 
     def close(self):
         self.cancel()
+
+    @staticmethod
+    def _workspace_path(identity):
+        """Deterministic workspace path for an identity, without
+        creating it (fork pool-miss peek must not create a pooled
+        workspace just to discover there is no binding)."""
+        profile, _, scope = identity.partition("|")
+        profile_hash = hashlib.sha256(
+            (profile or "default").encode()).hexdigest()[:12]
+        scope_hash = hashlib.sha256(
+            (scope or identity).encode()).hexdigest()[:16]
+        return os.path.join(_bridge_data_home(), profile_hash, scope_hash)
 
     def _make_workspace(self, identity):
         """Durable workspace for one conversation/call, seeded with the
@@ -712,14 +1908,12 @@ class OpenCodeBridgeClient:
         identities carry a uuid, so they are unique per call). One
         conversation = one OpenCode project, like a normal folder per
         task; the shared plugin workspace collided every chat into a
-        single project whose free-limit bucket exhausted. Removed when
-        the connection closes (session close/delete happens first)."""
-        profile, _, scope = identity.partition("|")
-        profile_hash = hashlib.sha256((profile or "default").encode()).hexdigest()[:12]
-        scope_hash = hashlib.sha256((scope or identity).encode()).hexdigest()[:16]
-        parent = os.path.join(_bridge_data_home(), profile_hash)
-        os.makedirs(parent, exist_ok=True)
-        path = os.path.join(parent, scope_hash)
+        single project whose free-limit bucket exhausted. Stateless
+        (uuid) workspaces are removed when their connection closes;
+        pooled scope workspaces are durable and persist with the
+        binding state for resume."""
+        path = self._workspace_path(identity)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         # Deterministic path, reused if a crash left it behind: sibling
         # suffix dirs accumulated as visible duplicate projects. Same-
         # scope concurrency is serialized by the pool/creation locks,
@@ -738,6 +1932,83 @@ class OpenCodeBridgeClient:
             shutil.rmtree(workspace, ignore_errors=True)
             raise
 
+    def _connect_pooled(self, timeout_seconds, scope, incoming):
+        """Connect for a pooled conversation, always resuming its
+        persisted main ACP session when one exists — even if the
+        incoming transcript diverged (compression/undo after restart).
+        Prefix proof decides delta vs candidate later; resuming first
+        is what keeps old main intact until promotion proof, instead
+        of deleting it on sight. Returns (conn, state); state is None
+        only when no binding existed or resume failed (caller seeds a
+        replacement and pending-deletes the unreachable old session
+        only after the replacement proves itself)."""
+        workspace = self._make_workspace(os.environ.get("HERMES_HOME", "") + "|" + scope)
+        state = _read_state(workspace)
+        delete_sids = []
+        expired_dirs = {}  # dir -> sids that must be confirmed deleted
+        # Prune sibling scope workspaces idle past the state TTL:
+        # expired bridge-owned sessions would otherwise linger in the
+        # GUI forever now that reap keeps them resumable.
+        parent = os.path.dirname(workspace)
+        try:
+            siblings = os.listdir(parent)
+        except OSError:
+            siblings = []
+        for name in siblings:
+            sibling = os.path.join(parent, name)
+            if sibling == workspace or not os.path.isdir(sibling):
+                continue
+            try:
+                age = time.time() - os.path.getmtime(os.path.join(sibling, _STATE_FILE))
+            except OSError:
+                continue
+            if age > _STATE_TTL_SECONDS:
+                with _POOL_LOCK:
+                    live = any(getattr(e.conn, "workspace", None) == sibling
+                               and _entry_busy(e) for e in _POOL.values())
+                if live:
+                    continue
+                expired = _read_state(sibling)
+                if not expired:
+                    # State file exists (age check passed) but is
+                    # unreadable/corrupt: its sids are unknown, and
+                    # removing the dir would destroy the only record.
+                    # Retain + log; a later fix/manual cleanup can act.
+                    _LOG.warning("opencode-bridge expired state "
+                                 "unreadable, retaining workspace")
+                    continue
+                sids = [expired["sessionId"]]
+                candidate = expired.get("candidate") or {}
+                if candidate.get("sessionId"):
+                    sids.append(candidate["sessionId"])
+                sids.extend(expired.get("pendingDeleteSids") or [])
+                delete_sids.extend(sids)
+                expired_dirs[sibling] = sids
+        # Durable workspace: never owned. An init failure inside
+        # _Connection closes the half-open connection, and owned
+        # cleanup would rmtree the workspace — destroying the
+        # persisted binding a retry needs to resume.
+        conn = _Connection(self, timeout_seconds, workspace=workspace, owned_workspace=False,
+                           resume_sid=state["sessionId"] if state else None,
+                           delete_sids=delete_sids)
+        conn.pooled = True
+        for expired_dir, sids in expired_dirs.items():
+            if set(sids) & set(conn.delete_failed_sids):
+                # Unconfirmed delete: keep the expired record so the
+                # next pooled creation retries, instead of orphaning
+                # the session in OpenCode with no pending record.
+                _LOG.warning("opencode-bridge expired delete "
+                             "unconfirmed, retaining workspace")
+                continue
+            shutil.rmtree(expired_dir, ignore_errors=True)
+        if state and conn.resumed:
+            return conn, state
+        if state and conn.resume_failed_sid:
+            state = dict(state)
+            state["_resume_failed_sid"] = conn.resume_failed_sid
+            return conn, state
+        return conn, None
+
     @contextmanager
     def _session(self, timeout_seconds, identity="discovery"):
         if self._cancelled.is_set():
@@ -745,7 +2016,7 @@ class OpenCodeBridgeClient:
         conn = self._connect(timeout_seconds,
                              os.environ.get("HERMES_HOME", "") + "|" + identity + "|" + uuid.uuid4().hex)
         try:
-            yield conn.session, lambda m, p, **kw: conn.request(m, p, timeout_seconds, **kw)
+            yield conn.session, lambda m, p, timeout_seconds=timeout_seconds, **kw: conn.request(m, p, timeout_seconds, **kw)
         finally:
             conn.close()
             with self._lock:
@@ -753,10 +2024,20 @@ class OpenCodeBridgeClient:
                     self.is_closed = True
 
     @staticmethod
-    def _server_message(message, send, text_parts, reasoning_parts):
+    def _server_message(message, send, text_parts, reasoning_parts,
+                        expected_sid=None):
         method = message["method"]
         if method == "session/update":
-            update = (message.get("params") or {}).get("update") or {}
+            params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            # Updates naming another session (main vs fork/candidate
+            # sharing one subprocess) must never enter this prompt's
+            # answer. A missing sessionId is accepted for CLI builds
+            # that omit it; a present, different one is conclusive.
+            sid = params.get("sessionId")
+            if expected_sid and isinstance(sid, str) and sid \
+                    and sid != expected_sid:
+                return
+            update = params.get("update") if isinstance(params.get("update"), dict) else {}
             kind = update.get("sessionUpdate")
             if kind in ("tool_call", "tool_call_update"):
                 # Notification only: native execution stays blocked by the
@@ -820,7 +2101,8 @@ class OpenCodeBridgeClient:
                 try:
                     result = request("session/set_config_option",
                                      {"sessionId": sid, "configId": "model",
-                                      "value": canonical})
+                                      "value": canonical},
+                                     timeout_seconds=max(1.0, deadline - time.monotonic()))
                 except RuntimeError:
                     continue  # catalog churn: listed but not selectable
                 if selected_value(result, "model") != canonical:
@@ -861,8 +2143,17 @@ class OpenCodeBridgeClient:
     @staticmethod
     def _prompt_on(conn, prompt, timeout_seconds, sid=None):
         text, reasoning = [], []
-        conn.request("session/prompt", {"sessionId": sid or conn.sid, "prompt": [{"type": "text", "text": prompt}]},
+        # ACP session/prompt has no maxTokens parameter (verified in
+        # OpenCode ACP source); the only honest lever is an explicit
+        # output-limit instruction plus surfacing vendor stopReason.
+        limit = getattr(getattr(conn, "client", None), "_max_tokens", None)
+        if isinstance(limit, int) and limit > 0:
+            prompt += f"\n\nOutput limit: keep your entire response within about {limit} tokens."
+        result = conn.request("session/prompt", {"sessionId": sid or conn.sid, "prompt": [{"type": "text", "text": prompt}]},
                      timeout_seconds, text_parts=text, reasoning_parts=reasoning)
+        conn.last_stop_reason = result.get("stopReason") if isinstance(result, dict) else None
+        if getattr(conn, "client", None) is not None:
+            conn.client._last_stop_reason = conn.last_stop_reason
         answer = "".join(text)
         if not answer.strip():
             raise RuntimeError("OpenCode returned no assistant text; not treating this as success")
@@ -880,142 +2171,893 @@ class OpenCodeBridgeClient:
         finally:
             conn.close()
 
-    def _run_forked(self, pooled, delta, timeout_seconds, model=None, effort=None):
-        """ACP session/fork from main: warm prefix/affinity, main intact."""
+    def _run_forked(self, pooled, delta, timeout_seconds, model=None, effort=None,
+                    force_configure=False, tools=None, tool_choice=None):
+        """ACP session/fork from main: warm prefix/affinity, main intact.
+        force_configure (main just resumed, live config unconfirmed)
+        configures the fork even when state claims model/effort match;
+        main itself stays unconfirmed for its own first prompt. Updated
+        tool schemas/tool_choice ride the fork delta exactly like a
+        main delta: the fork inherits main's seeded schemas, which are
+        stale when the review toolset differs."""
         conn = pooled.conn
         forked = conn.request("session/fork", {"sessionId": conn.sid, "cwd": conn.workspace, "mcpServers": []}, timeout_seconds)
         fork_sid = forked.get("sessionId")
-        if not fork_sid:
-            raise RuntimeError("OpenCode ACP fork returned no session ID")
+        if not fork_sid or fork_sid == conn.sid:
+            raise RuntimeError("OpenCode ACP fork returned no distinct session ID")
         try:
-            if model and (decode_model_id(model) != pooled.model or effort != pooled.effort):
+            if model and (force_configure or decode_model_id(model) != pooled.model or effort != pooled.effort):
                 self._configure(conn, decode_model_id(model), effort, timeout_seconds, sid=fork_sid)
-            return self._prompt_on(conn, render_delta(delta), timeout_seconds, sid=fork_sid)
+            try:
+                return self._prompt_on(
+                    conn, render_delta(
+                        delta,
+                        tools=tools if _hash_json(tools) != pooled.tools_hash else None,
+                        tool_choice=tool_choice),
+                    timeout_seconds, sid=fork_sid)
+            except BaseException as exc:
+                # Prompt may have landed/billed: caller must not run a
+                # second stateless prompt for the same Hermes turn.
+                raise _ForkPromptFailed(str(exc)) from exc
         finally:
-            for method in ("session/close", "session/delete"):
-                try:
-                    conn.request(method, {"sessionId": fork_sid}, min(timeout_seconds, 10))
-                except Exception:
-                    pass
+            if not self._delete_sid_on(conn, fork_sid, timeout_seconds):
+                # No silent orphan: pending-delete, persisted, flushed
+                # on the next main proof.
+                self._pending_delete(pooled, fork_sid)
+                _write_state(pooled)
+
+    @staticmethod
+    def _delta_rest(messages, extension, last_answer):
+        """(delta, system_update) if extension proves continuity and
+        the first new assistant row matches the answer that session
+        actually gave; else (None, [])."""
+        if extension is None:
+            return None, []
+        rest_start, system_changed = extension
+        rest = list(messages[rest_start:])
+        if rest and rest[0].get("role") == "assistant":
+            said = render_content(rest[0].get("content")).strip()
+            if not _answer_matches(said, last_answer, rest[0]):
+                return None, []
+            rest = rest[1:]
+        if not rest:
+            return None, []
+        system_update = (list(messages[:_leading_system_count(
+            _canonical_messages(messages))]) if system_changed else [])
+        return rest, system_update
+
+    def _adopt_conn(self, conn):
+        previous = conn.client
+        if previous is not self:
+            with previous._lock:
+                previous._processes.discard(conn.owner)
+                previous._connections.discard(conn)
+            conn.client = self
+            with self._lock:
+                self._processes.add(conn.owner)
+                self._connections.add(conn)
+                self.is_closed = False
+
+    def _delete_sid_on(self, conn, sid, timeout_seconds):
+        """Delete a sid via conn. True only when session/delete is
+        confirmed (or there is nothing to delete: empty sid, or the
+        connection's own live session). Callers retain unconfirmed
+        sids as pending deletes instead of orphaning them.
+        timeout_seconds is the total budget for close+delete."""
+        if not sid or sid == conn.sid:
+            return True
+        if conn.dead:
+            return False
+        deadline = time.monotonic() + min(
+            effective_timeout(timeout_seconds), 10.0)
+        deleted = False
+        for method in ("session/close", "session/delete"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                conn.request(method, {"sessionId": sid}, remaining)
+                if method == "session/delete":
+                    deleted = True
+            except TimeoutError:
+                proc = getattr(conn, "proc", None)
+                if proc is not None and proc.poll() is None:
+                    conn.dead = False
+            except Exception as exc:
+                if method == "session/delete" and _definitively_gone(exc):
+                    deleted = True
+        return deleted
+
+    @staticmethod
+    def _pending_delete(pooled, sid):
+        if sid and sid not in pooled.pending_delete_sids:
+            pooled.pending_delete_sids.append(sid)
+
+    def _drop_candidate(self, pooled, timeout_seconds):
+        """Retire candidate into pending-delete and stop its subprocess.
+        The session itself is deleted by _persist_then_flush only
+        after the binding that no longer references it is durable:
+        deleting first and crashing would leave disk pointing at a
+        deleted candidate (and a stale main fingerprint)."""
+        if pooled.candidate_conn is not None:
+            self._adopt_conn(pooled.candidate_conn)
+            self._pending_delete(pooled, pooled.candidate_conn.sid)
+            pooled.candidate_conn.close(delete_session=False,
+                                        remove_workspace=False)
+        elif pooled.candidate_state:
+            self._pending_delete(
+                pooled, pooled.candidate_state.get("sessionId"))
+        pooled.clear_candidate()
+
+    def _persist_then_flush(self, pooled, timeout_seconds, only=None):
+        """Persist binding, then flush pending deletes, then persist
+        the cleared list. If the first write fails, nothing is
+        deleted: pending sids stay in memory (and the old binding on
+        disk still references live sessions) for the next proof.
+        `only` restricts the flush to sids whose proof just landed
+        (e.g. a retired candidate): unrelated pending deletes, like a
+        resume-failed old main awaiting extension proof, must not be
+        flushed early by an unrelated candidate seed."""
+        if not _write_state(pooled):
+            _LOG.warning("opencode-bridge deferring pending deletes: "
+                         "binding not durable")
+            return False
+        if only is None:
+            self._flush_pending_deletes(pooled, timeout_seconds)
+        else:
+            pooled.pending_delete_sids = [
+                sid for sid in dict.fromkeys(pooled.pending_delete_sids)
+                if sid not in only
+                or not self._delete_sid_on(pooled.conn, sid, timeout_seconds)]
+        _write_state(pooled)
+        return True
+
+    def _flush_pending_deletes(self, pooled, timeout_seconds):
+        """Bounded flush: at most _FLUSH_MAX_PER_CALL sids and
+        _FLUSH_BUDGET_SECONDS total (capped by the caller's timeout),
+        however long the pending list grew. Clear only confirmed
+        deletes; attempted failures rotate behind unattempted sids
+        so one hanging/refusing sid cannot starve the rest forever,
+        and everything unconfirmed stays pending (persisted via
+        _write_state) for the next proof/flush. This runs under
+        pooled.lock after a successful prompt, so an unbounded
+        flush would delay the answer and every queued same-scope
+        turn by up to ~20s per accumulated sid."""
+        budget = min(effective_timeout(timeout_seconds),
+                     _FLUSH_BUDGET_SECONDS)
+        deadline = time.monotonic() + budget
+        pending = list(dict.fromkeys(pooled.pending_delete_sids))
+        failures, remaining = [], []
+        for index, sid in enumerate(pending):
+            left = deadline - time.monotonic()
+            if index >= _FLUSH_MAX_PER_CALL or left <= 0:
+                remaining = pending[index:]
+                break
+            if not self._delete_sid_on(pooled.conn, sid, left):
+                failures.append(sid)
+        pooled.pending_delete_sids = remaining + failures
+
+    def _prompt_delta_on(self, conn, current_model, current_effort,
+                         current_tools_hash, *, canonical_model, effort,
+                         delta, system_update, tools, tool_choice,
+                         timeout_seconds, force_configure=False):
+        tools_hash = _hash_json(tools)
+        if (force_configure or getattr(conn, "_config_unknown", False)
+                or canonical_model != current_model
+                or effort != current_effort):
+            try:
+                self._configure(conn, canonical_model, effort, timeout_seconds)
+            except BaseException:
+                conn._config_unknown = True
+                raise
+            conn._config_unknown = False
+        conn._prompt_failed = False
+        try:
+            answer, reasoning = self._prompt_on(
+                conn, render_delta(system_update + delta,
+                                   tools=tools if tools_hash != current_tools_hash else None,
+                                   tool_choice=tool_choice),
+                timeout_seconds)
+        except BaseException:
+            # Prompt phase (not configure): the turn may already be
+            # recorded in the session. Caller marks it uncertain so a
+            # Hermes retry never re-sends the same delta.
+            conn._prompt_failed = True
+            raise
+        return answer, reasoning, tools_hash
+
+    def _seed_candidate(self, pooled, *, model, canonical_model, messages,
+                        incoming, tools, tool_choice, timeout_seconds, effort):
+        """Divergence: seed a RETAINED candidate session with the
+        divergent (e.g. Hermes-compacted) transcript. Main stays
+        intact until a later turn extends candidate (promote) or main
+        (drop candidate). Old candidate, if any, is deleted only
+        after the new candidate prompt succeeds."""
+        conn = _Connection(self, timeout_seconds,
+                           workspace=pooled.conn.workspace,
+                           owned_workspace=False)
+        conn.pooled = True
+        conn.busy = True
+        try:
+            self._configure(conn, canonical_model, effort, timeout_seconds)
+            answer, reasoning = self._prompt_on(
+                conn, render_prompt(messages, tools, tool_choice), timeout_seconds)
+        except BaseException:
+            if not conn.close(delete_session=True, remove_workspace=False):
+                self._pending_delete(pooled, conn.sid)
+                _write_state(pooled)
+            raise
+        finally:
+            conn.busy = False
+        old_conn, old_state = pooled.candidate_conn, pooled.candidate_state
+        pooled.set_candidate(conn, incoming, answer, canonical_model,
+                             effort, _hash_json(tools))
+        retired = set()
+        if old_conn is not None:
+            self._adopt_conn(old_conn)  # creating client may be cancelled
+            self._pending_delete(pooled, old_conn.sid)
+            retired.add(old_conn.sid)
+            old_conn.close(delete_session=False, remove_workspace=False)
+        elif old_state:
+            self._pending_delete(pooled, old_state.get("sessionId"))
+            retired.add(old_state.get("sessionId"))
+        # New candidate durable before old candidate is deleted.
+        self._persist_then_flush(pooled, timeout_seconds, only=retired)
+        _diag("candidate", pooled.scope, pooled.hermes_session_id,
+              len(incoming), conn.sid, main_hash=_short_hash(pooled.conn.sid))
+        return answer, reasoning
+
+    def _promote_candidate(self, pooled, *, delta, system_update,
+                           canonical_model, effort, messages, incoming,
+                           tools, tool_choice, timeout_seconds):
+        """Incoming extends candidate: delta on candidate, then swap
+        it to main and delete old main exactly once, after success.
+        A dead live candidate is resumed by sid; an unreachable one
+        (resume failed, or it dies mid-delta) is pending-deleted and
+        a fresh candidate is seeded with the full transcript — never
+        a permanently stuck promotion retrying a dead connection."""
+        conn = pooled.candidate_conn
+        if conn is not None and (conn.dead or conn.proc.poll() is not None):
+            # Live candidate subprocess died (kill/cancel/reap race):
+            # keep its sid/fingerprint as persisted candidate state
+            # and fall through to the resume path below.
+            self._adopt_conn(conn)
+            pooled.candidate_state = {
+                "sessionId": conn.sid,
+                "sentHashes": pooled.candidate_hashes,
+                "sentRoles": pooled.candidate_roles,
+                "lastAnswer": pooled.candidate_answer,
+                "model": pooled.candidate_model,
+                "effort": pooled.candidate_effort,
+                "toolsHash": pooled.candidate_tools_hash,
+            }
+            conn.close(delete_session=False, remove_workspace=False)
+            pooled.candidate_conn = None
+            conn = None
+        if conn is None:
+            # Candidate persisted across restart/death: resume it now.
+            state = pooled.candidate_state or {}
+            conn = _Connection(self, timeout_seconds,
+                               workspace=pooled.conn.workspace,
+                               owned_workspace=False,
+                               resume_sid=state.get("sessionId"))
+            conn.pooled = True
+            if not conn.resumed:
+                # Candidate unreachable: seed a fresh candidate with
+                # the full current transcript; main still intact.
+                # _Connection already created a new EMPTY session
+                # after the failed resume: delete it, never orphan.
+                failed = conn.resume_failed_sid
+                empty_sid = conn.sid
+                if not conn.close(delete_session=True,
+                                  remove_workspace=False):
+                    self._pending_delete(pooled, empty_sid)
+                self._pending_delete(pooled, failed)
+                pooled.clear_candidate()
+                return self._seed_candidate(
+                    pooled, model=None, canonical_model=canonical_model,
+                    messages=messages, incoming=incoming, tools=tools,
+                    tool_choice=tool_choice,
+                    timeout_seconds=timeout_seconds, effort=effort)
+            pooled.candidate_conn = conn
+            # Resumed candidate: live config unconfirmed, force
+            # configure on this first prompt (see needs_configure).
+            pooled.candidate_needs_configure = True
+        self._adopt_conn(conn)
+        conn.busy = True
+        try:
+            answer, reasoning, tools_hash = self._prompt_delta_on(
+                conn, pooled.candidate_model, pooled.candidate_effort,
+                pooled.candidate_tools_hash,
+                canonical_model=canonical_model, effort=effort,
+                delta=delta, system_update=system_update, tools=tools,
+                tool_choice=tool_choice, timeout_seconds=timeout_seconds,
+                force_configure=pooled.candidate_needs_configure)
+        except (RuntimeError, TimeoutError):
+            if getattr(conn, "_prompt_failed", False) and not conn.dead:
+                pooled.candidate_uncertain = True
+                _write_state(pooled)
+            if not conn.dead:
+                raise
+            # Candidate died mid-delta: the delta may or may not have
+            # landed, so resuming/retrying it could duplicate the
+            # turn. Pending-delete it and seed a fresh candidate
+            # with the full current transcript; main still intact.
+            self._pending_delete(pooled, conn.sid)
+            pooled.clear_candidate()
+            conn.close(delete_session=False, remove_workspace=False)
+            return self._seed_candidate(
+                pooled, model=None, canonical_model=canonical_model,
+                messages=messages, incoming=incoming, tools=tools,
+                tool_choice=tool_choice,
+                timeout_seconds=timeout_seconds, effort=effort)
+        finally:
+            conn.busy = False
+        old_conn = pooled.conn
+        pooled.conn = conn
+        pooled.model, pooled.effort = canonical_model, effort
+        pooled.tools_hash = tools_hash
+        pooled.needs_configure = False
+        pooled.uncertain = False
+        pooled.set_sent(incoming, answer)
+        pooled.clear_candidate()
+        pooled.pending_system = []
+        self._adopt_conn(old_conn)
+        self._pending_delete(pooled, old_conn.sid)
+        old_conn.close(delete_session=False, remove_workspace=False)
+        # New main durable BEFORE old main is deleted: crashing after
+        # the delete with the old binding on disk would resume a
+        # deleted session and pending-delete the real main.
+        self._persist_then_flush(pooled, timeout_seconds)
+        _diag("promote", pooled.scope, pooled.hermes_session_id,
+              len(incoming), conn.sid, old_hash=_short_hash(old_conn.sid))
+        return answer, reasoning
+
+    def _replace_dead_locked(self, pooled, key, *, canonical_model,
+                             messages, incoming, tools, tool_choice,
+                             timeout_seconds, effort):
+        """Dead main subprocess mid-prompt and resume already failed
+        upstream: seed replacement first, delete old only after the
+        replacement prompt succeeds."""
+        old_conn = pooled.conn
+        # Durable workspace: never owned (see _connect_pooled) — an
+        # init failure must not rmtree the persisted binding.
+        conn = _Connection(self, timeout_seconds,
+                           workspace=old_conn.workspace,
+                           owned_workspace=False)
+        conn.pooled = True
+        conn.busy = True
+        try:
+            self._configure(conn, canonical_model, effort, timeout_seconds)
+            answer, reasoning = self._prompt_on(
+                conn, render_prompt(messages, tools, tool_choice), timeout_seconds)
+        except BaseException:
+            if not conn.close(delete_session=True, remove_workspace=False):
+                self._pending_delete(pooled, conn.sid)
+                _write_state(pooled)
+            raise
+        finally:
+            conn.busy = False
+        pooled.conn = conn
+        pooled.model, pooled.effort = canonical_model, effort
+        pooled.tools_hash = _hash_json(tools)
+        pooled.needs_configure = False
+        pooled.uncertain = False
+        pooled.set_sent(incoming, answer)
+        pooled.pending_system = []
+        self._pending_delete(pooled, old_conn.sid)
+        old_conn.close(delete_session=False, remove_workspace=False)
+        self._persist_then_flush(pooled, timeout_seconds)
+        _diag("replace-dead", pooled.scope, pooled.hermes_session_id,
+              len(incoming), conn.sid)
+        return answer, reasoning
 
     def _run_pooled_locked(self, pooled, key, *, model, canonical_model,
                            messages, incoming, tools, tool_choice,
                            timeout_seconds, effort):
-        """Pooled session body; caller holds pooled.lock, busy=True."""
-        delta = None
-        if (not pooled.conn.dead and len(incoming) > len(pooled.sent)
-                and incoming[:len(pooled.sent)] == pooled.sent):
-            rest = list(messages[len(pooled.sent):])
-            if rest and rest[0].get("role") == "assistant":
-                said = render_content(rest[0].get("content")).strip()
-                if said and pooled.last_answer.strip() and said not in pooled.last_answer and pooled.last_answer.strip() not in said:
-                    rest = None  # divergent fork
-                else:
-                    rest = rest[1:]
-            delta = rest
+        """Turn algorithm. Caller holds pooled.lock, busy=True.
+
+        IDs identify the conversation; fingerprint proves continuity.
+        Delta only on exact non-system prefix extension + last-answer
+        match (system may change, rides delta). Fork signature ->
+        ACP fork. Divergence -> retained candidate seeded with the
+        divergent transcript; promotion/drop on the next proof."""
+        extension = None
+        if not pooled.conn.dead and not pooled.uncertain:
+            extension = _prefix_extension_hashes(
+                pooled.sent_hashes, pooled.sent_roles, incoming)
+        delta, system_update = self._delta_rest(
+            messages, extension, pooled.last_answer)
+        if not system_update and pooled.pending_system:
+            system_update = list(pooled.pending_system)
         if delta and _is_fork_request(delta):
             try:
-                return self._run_forked(pooled, delta, timeout_seconds, model=model, effort=effort)
+                answer, reasoning = self._run_forked(
+                    pooled, system_update + delta,
+                    timeout_seconds, model=model, effort=effort,
+                    force_configure=pooled.needs_configure,
+                    tools=tools, tool_choice=tool_choice)
+                _diag("fork", pooled.scope, pooled.hermes_session_id,
+                      len(incoming), pooled.conn.sid)
+                return answer, reasoning
+            except _ForkPromptFailed:
+                raise  # already prompted once; never double-prompt
             except RuntimeError:
                 if pooled.conn.dead:
                     raise
-                # Fork unavailable: stateless full resend, never main.
-                return self._run_prompt(render_prompt(messages, tools, tool_choice),
-                                        model=model, timeout_seconds=timeout_seconds, effort=effort)
+                # Fork creation/configure failed before any prompt:
+                # stateless full prompt is the first prompt, safe.
+                _diag("fork-stateless", pooled.scope,
+                      pooled.hermes_session_id, len(incoming),
+                      pooled.conn.sid)
+                return self._run_prompt(
+                    render_prompt(messages, tools, tool_choice),
+                    model=model, timeout_seconds=timeout_seconds,
+                    effort=effort)
         if delta:
-            tools_hash = _hash_json(tools)
             try:
-                if canonical_model != pooled.model or effort != pooled.effort:
-                    self._configure(pooled.conn, canonical_model, effort, timeout_seconds)
-                    pooled.model, pooled.effort = canonical_model, effort
-                answer, reasoning = self._prompt_on(
-                    pooled.conn,
-                    render_delta(delta,
-                                 tools=tools if tools_hash != pooled.tools_hash else None,
-                                 tool_choice=tool_choice),
-                    timeout_seconds)
-            except RuntimeError:
+                answer, reasoning, tools_hash = self._prompt_delta_on(
+                    pooled.conn, pooled.model, pooled.effort,
+                    pooled.tools_hash, canonical_model=canonical_model,
+                    effort=effort, delta=delta,
+                    system_update=system_update, tools=tools,
+                    tool_choice=tool_choice,
+                    timeout_seconds=timeout_seconds,
+                    force_configure=pooled.needs_configure)
+            except (RuntimeError, TimeoutError):
+                if getattr(pooled.conn, "_prompt_failed", False):
+                    # Turn may be recorded in main already. Persist
+                    # uncertainty before raising/replacing so a retry
+                    # (even after restart) cannot re-delta it.
+                    pooled.uncertain = True
+                    _write_state(pooled)
                 if not pooled.conn.dead:
                     raise
-                with _POOL_LOCK:
-                    _POOL.pop(key, None)
-                pooled.conn.close()
-                # Dead process: full resend on a fresh session.
-                return self._run_prompt(render_prompt(messages, tools, tool_choice),
-                                        model=model, timeout_seconds=timeout_seconds, effort=effort)
-            pooled.sent = incoming
-            pooled.last_answer = answer
+                return self._replace_dead_locked(
+                    pooled, key, canonical_model=canonical_model,
+                    messages=messages, incoming=incoming, tools=tools,
+                    tool_choice=tool_choice,
+                    timeout_seconds=timeout_seconds, effort=effort)
+            pooled.model, pooled.effort = canonical_model, effort
             pooled.tools_hash = tools_hash
+            pooled.needs_configure = False
+            pooled.uncertain = False
+            pooled.set_sent(incoming, answer)
+            pooled.pending_system = []
+            # Main proved itself: candidate drops to pending, binding
+            # persists, only then are pending sessions deleted.
+            had_candidate = bool(pooled.candidate_conn
+                                 or pooled.candidate_state)
+            self._drop_candidate(pooled, timeout_seconds)
+            self._persist_then_flush(pooled, timeout_seconds)
+            _diag("delta", pooled.scope, pooled.hermes_session_id,
+                  len(incoming), pooled.conn.sid,
+                  candidate_dropped=int(had_candidate))
             return answer, reasoning
-        # Divergence / nothing new: stateless full resend, main intact.
-        return self._run_prompt(render_prompt(messages, tools, tool_choice),
-                                model=model, timeout_seconds=timeout_seconds, effort=effort)
+        # Divergence / nothing new.
+        mismatch = (_mismatch_detail(pooled.sent, incoming)
+                    if pooled.sent else
+                    _mismatch_detail_hashes(pooled.sent_hashes,
+                                            pooled.sent_roles, incoming))
+        _diag("divergence", pooled.scope, pooled.hermes_session_id,
+              len(incoming), pooled.conn.sid, mismatch=mismatch)
+        if _is_fork_request(messages):
+            _diag("fork-stateless", pooled.scope, pooled.hermes_session_id,
+                  len(incoming), pooled.conn.sid)
+            return self._run_prompt(render_prompt(messages, tools, tool_choice),
+                                    model=model,
+                                    timeout_seconds=timeout_seconds,
+                                    effort=effort)
+        candidate_hashes = pooled.candidate_hashes
+        candidate_roles = pooled.candidate_roles
+        if (candidate_hashes and not pooled.candidate_uncertain
+                and candidate_hashes == _message_hashes(incoming)
+                and pooled.candidate_answer
+                and pooled.candidate_model == canonical_model
+                and pooled.candidate_effort == effort
+                and pooled.candidate_tools_hash == _hash_json(tools)):
+            # Exact retry of the candidate turn (answer lost between
+            # bridge and Hermes): the candidate already holds this
+            # transcript and its answer. Reseeding would duplicate
+            # the session and destroy the promotion proof; return the
+            # stored answer, candidate retained for extension proof.
+            # A stored answer that no longer parses under the current
+            # tools/tool_choice falls through to a fresh seed, so a
+            # malformed envelope cannot loop forever.
+            try:
+                calls, _ = parse_tool_calls(pooled.candidate_answer,
+                                            tools, tool_choice)
+                forced = (isinstance(tool_choice, dict)
+                          and tool_choice.get("type") == "function")
+                if not (forced and not calls):
+                    _diag("candidate-exact-retry", pooled.scope,
+                          pooled.hermes_session_id, len(incoming),
+                          pooled.candidate_conn.sid
+                          if pooled.candidate_conn else None)
+                    return pooled.candidate_answer, ""
+            except ValueError:
+                pass
+        if candidate_hashes and not pooled.candidate_uncertain:
+            cand_extension = _prefix_extension_hashes(
+                candidate_hashes, candidate_roles, incoming)
+            cand_delta, cand_system = self._delta_rest(
+                messages, cand_extension, pooled.candidate_answer)
+            if cand_delta:
+                return self._promote_candidate(
+                    pooled, delta=cand_delta, system_update=cand_system,
+                    canonical_model=canonical_model, effort=effort,
+                    messages=messages, incoming=incoming, tools=tools,
+                    tool_choice=tool_choice,
+                    timeout_seconds=timeout_seconds)
+        return self._seed_candidate(
+            pooled, model=model, canonical_model=canonical_model,
+            messages=messages, incoming=incoming, tools=tools,
+            tool_choice=tool_choice, timeout_seconds=timeout_seconds,
+            effort=effort)
 
-    def _run_pooled(self, *, model, messages, tools, tool_choice, timeout_seconds, effort, scope):
-        """Persistent session per conversation; delta prompts after first.
+    def _retain_undeleted(self, pooled, conn):
+        """Merge bounded-flush leftovers into pending deletes,
+        excluding live main/candidate sids."""
+        live = {conn.sid}
+        if pooled.candidate_conn is not None:
+            live.add(pooled.candidate_conn.sid)
+        candidate = pooled.candidate_state or {}
+        if candidate.get("sessionId"):
+            live.add(candidate["sessionId"])
+        for sid in getattr(conn, "undeleted_sids", []):
+            if sid not in live:
+                self._pending_delete(pooled, sid)
 
-        Reuse only when incoming transcript extends exactly what the
-        session already saw. Divergence (edit, compaction, undo) falls
-        back to a stateless full resend and never pollutes main.
-        Model/effort/tools/tool_choice are NOT in the pool key:
-        switching reconfigures/updates the same ACP session in place,
-        like OpenCode GUI, instead of spawning a new visible session
-        (and sibling workspace) per change.
-        """
+    def _retain_undeleted_in_state(self, conn, state):
+        """Fork-stateless path: no pooled entry exists, so bounded-
+        flush leftovers are appended to the persisted binding's
+        pending deletes instead of being dropped with the dirs
+        that named them."""
+        undeleted = [sid for sid in getattr(conn, "undeleted_sids", [])
+                     if sid and sid != (state or {}).get("sessionId")]
+        if not undeleted or not state:
+            return
+        retained = {k: v for k, v in state.items()
+                    if not k.startswith("_")}
+        pending = list(dict.fromkeys(
+            list(retained.get("pendingDeleteSids") or []) + undeleted))
+        candidate = retained.get("candidate") or {}
+        live = {retained.get("sessionId"), candidate.get("sessionId")}
+        retained["pendingDeleteSids"] = [sid for sid in pending
+                                         if sid not in live]
+        path = os.path.join(conn.workspace, _STATE_FILE)
+        try:
+            tmp = path + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(retained, fh)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _run_pooled(self, *, model, messages, tools, tool_choice,
+                    timeout_seconds, effort, scope, hermes_session_id=""):
+        """One Hermes logical conversation = one durable OpenCode main
+        session. Binding key is (HERMES_HOME profile, cache_scope_id)
+        — delegate sub_ scopes also include session_id (see
+        _binding_scope). Model/effort/tools switches reconfigure the
+        same session in place; /new and /branch change scope and so
+        create a new binding naturally, no command detection.
+
+        Locking/admission: reap and dead-entry teardown run outside
+        _POOL_LOCK; creation reserves a pool slot before spawning
+        (bounded admission); create-lock and pooled-turn waits are
+        FIFO tickets reserved atomically with the claim and bounded
+        by this call's timeout/cancellation, so a later turn can
+        neither overtake an earlier/resumed turn nor execute stale
+        after queueing past its deadline."""
         canonical_model = decode_model_id(model)
         if not canonical_model:
             raise ValueError(f"OpenCode Bridge cannot parse model id: {model!r}")
-        key = (self.command, tuple(self.args), self.workspace,
-               os.environ.get("HERMES_HOME", ""), scope)
+        key = (os.environ.get("HERMES_HOME", ""), scope)
         incoming = _canonical_messages(messages)
+        wait_deadline = time.monotonic() + effective_timeout(timeout_seconds)
+        claimed = False
+        ticket = None
+        pooled = None
+
+        def release_claim():
+            nonlocal claimed, ticket
+            if claimed and pooled is not None:
+                if ticket is not None:
+                    pooled.lock.cancel_ticket(ticket)
+                    ticket = None
+                with _POOL_COND:
+                    pooled.claims = max(0, pooled.claims - 1)
+                    _POOL_COND.notify_all()
+                claimed = False
+
+        def claim_locked(entry):
+            # Claim + FIFO turn ticket atomically under _POOL_LOCK:
+            # reap/eviction must skip this entry while we queue, and
+            # ticket order must equal claim (arrival) order.
+            nonlocal claimed, ticket
+            entry.claims += 1
+            ticket = entry.lock.reserve()
+            claimed = True
+
+        def dead_entry_locked(entry):
+            return (entry is not None and not _entry_busy(entry)
+                    and (entry.conn.dead
+                         or entry.conn.proc.poll() is not None))
+
         with _POOL_LOCK:
-            _pool_reap_locked()
+            victims = _pool_reap_locked()
             pooled = _POOL.get(key)
+            if dead_entry_locked(pooled):
+                # Dead subprocess (gateway kill/cancel/client close):
+                # drop in-memory entry only; creation below resumes
+                # the persisted session. Never delete main here, and
+                # never tear down an entry another same-scope caller
+                # is running/queued on (busy/claimed): that caller
+                # owns recovery, this one queues on the turn ticket.
+                victims.append(_pop_entry_locked(key))
+                pooled = None
+            elif pooled is not None:
+                claim_locked(pooled)
+        try:
+            _close_victims(victims)
+        except BaseException:
+            release_claim()
+            raise
         if pooled is None:
-            # Serialize first-call creation per conversation.
-            with _create_lock(key):
+            _diag("pool-miss", scope, hermes_session_id, len(incoming),
+                  None, pool_size=len(_POOL))
+            create_lock, create_ticket = _create_lock_reserve(key)
+            try:
+                create_lock.wait(create_ticket, deadline=wait_deadline,
+                                 cancelled=self._cancelled)
+            except BaseException:
+                _create_lock_abandon(key, create_lock, create_ticket)
+                raise
+            seed_result = None
+            insertion_victims = []
+            create_held = True
+            try:
                 with _POOL_LOCK:
                     pooled = _POOL.get(key)
+                    dead_victims = []
+                    if dead_entry_locked(pooled):
+                        dead_victims.append(_pop_entry_locked(key))
+                        pooled = None
+                    elif pooled is not None:
+                        claim_locked(pooled)
+                # Same-key teardown finishes before admission/connect
+                # so resume never races the old subprocess stopping.
+                _close_victims(dead_victims)
                 if pooled is None:
-                    conn = self._connect(timeout_seconds,
-                                         os.environ.get("HERMES_HOME", "") + "|" + scope)
+                    if _is_fork_request(messages):
+                        # Fork signature with no resumed binding must
+                        # never seed/pollute a pooled main. With no
+                        # persisted binding at all, go stateless
+                        # without even creating a pooled session;
+                        # with a binding, connect/resume below and
+                        # the locked turn forks from main (or, if
+                        # resume fails, the seed branch goes
+                        # stateless and preserves the binding).
+                        workspace = self._workspace_path(
+                            os.environ.get("HERMES_HOME", "") + "|" + scope)
+                        if _read_state(workspace) is None:
+                            _diag("fork-stateless", scope,
+                                  hermes_session_id, len(incoming), None)
+                            raise _StatelessFork
+                    _pool_admit(key, wait_deadline, self._cancelled)
+                    reservation = True
                     try:
-                        self._configure(conn, canonical_model, effort, timeout_seconds)
-                        answer, reasoning = self._prompt_on(
-                            conn, render_prompt(messages, tools, tool_choice), timeout_seconds)
-                    except BaseException:
-                        conn.close()
-                        raise
-                    pooled = _Pooled(conn, canonical_model, effort, _hash_json(tools))
-                    pooled.sent, pooled.last_answer = incoming, answer
-                    with _POOL_LOCK:
-                        _POOL[key] = pooled
-                        _pool_reap_locked()
-                    return answer, reasoning
-        with pooled.lock:
+                        _wait_teardown(key, wait_deadline,
+                                       self._cancelled)
+                        try:
+                            conn, state = self._connect_pooled(
+                                timeout_seconds, scope, incoming)
+                        except _ResumeTransient:
+                            if not _is_fork_request(messages):
+                                raise
+                            _diag("fork-stateless", scope,
+                                  hermes_session_id, len(incoming), None)
+                            raise _StatelessFork
+                        if state is not None and conn.resumed:
+                            # Missing state model/effort stays missing
+                            # (None), never assumed to be the requested
+                            # one; needs_configure forces confirmation
+                            # on the first prompt after resume regardless.
+                            pooled = _Pooled(
+                                conn, state.get("model") or None,
+                                state.get("effort") or None,
+                                state.get("toolsHash") or "")
+                            pooled.needs_configure = True
+                            pooled.scope = scope
+                            pooled.hermes_session_id = hermes_session_id
+                            pooled.sent_hashes = list(state["sentHashes"])
+                            pooled.sent_roles = list(state["sentRoles"])
+                            pooled.last_answer = state["lastAnswer"]
+                            pooled.pending_delete_sids = list(
+                                state.get("pendingDeleteSids") or [])
+                            pooled.uncertain = bool(state.get("uncertain"))
+                            candidate = state.get("candidate")
+                            if isinstance(candidate, dict):
+                                pooled.candidate_state = candidate
+                                pooled.candidate_hashes = list(
+                                    candidate["sentHashes"])
+                                pooled.candidate_roles = list(
+                                    candidate["sentRoles"])
+                                pooled.candidate_answer = candidate["lastAnswer"]
+                                pooled.candidate_model = (
+                                    candidate.get("model") or None)
+                                pooled.candidate_effort = (
+                                    candidate.get("effort") or None)
+                                pooled.candidate_tools_hash = (
+                                    candidate.get("toolsHash") or "")
+                                pooled.candidate_uncertain = bool(
+                                    candidate.get("uncertain"))
+                            self._retain_undeleted(pooled, conn)
+                            _diag("resume", scope, hermes_session_id,
+                                  len(incoming), conn.sid)
+                            # Claim + first turn ticket before
+                            # insertion: the insertion reap cannot
+                            # evict the just-resumed entry, and a
+                            # later same-scope caller queueing on
+                            # the create lock cannot overtake this
+                            # resume turn however threads schedule.
+                            pooled.claims = 1
+                            ticket = pooled.lock.reserve()
+                            claimed = True
+                            _write_state(pooled)
+                            with _POOL_COND:
+                                _POOL[key] = pooled
+                                _POOL_RESERVATIONS.discard(key)
+                                reservation = False
+                                insertion_victims = _pool_reap_locked(
+                                    exclude=pooled)
+                                _POOL_COND.notify_all()
+                        else:
+                            if _is_fork_request(messages):
+                                # Binding exists but resume failed: fork
+                                # goes stateless, the empty replacement
+                                # session is deleted, and the persisted
+                                # binding stays untouched for a later
+                                # main turn to resume/retry.
+                                self._retain_undeleted_in_state(conn, state)
+                                conn.close(delete_session=True,
+                                           remove_workspace=False)
+                                _diag("fork-stateless", scope,
+                                      hermes_session_id, len(incoming), None)
+                                raise _StatelessFork
+                            # No binding, or resume failed: seed replacement.
+                            # Unreachable old session is pending-delete,
+                            # flushed only after a later extension proof.
+                            conn.busy = True
+                            try:
+                                self._configure(conn, canonical_model, effort,
+                                                timeout_seconds)
+                                answer, reasoning = self._prompt_on(
+                                    conn, render_prompt(messages, tools, tool_choice),
+                                    timeout_seconds)
+                            except BaseException:
+                                conn.close(delete_session=True,
+                                           remove_workspace=False)
+                                raise
+                            finally:
+                                conn.busy = False
+                            pooled = _Pooled(conn, canonical_model, effort,
+                                            _hash_json(tools))
+                            pooled.scope = scope
+                            pooled.hermes_session_id = hermes_session_id
+                            pooled.set_sent(incoming, answer)
+                            if state and state.get("_resume_failed_sid"):
+                                self._pending_delete(
+                                    pooled, state["_resume_failed_sid"])
+                                for sid in state.get("pendingDeleteSids") or []:
+                                    self._pending_delete(pooled, sid)
+                                # The persisted candidate is not carried
+                                # into the replacement binding: pending-
+                                # delete it too, never drop it silently.
+                                candidate = state.get("candidate")
+                                if isinstance(candidate, dict):
+                                    self._pending_delete(
+                                        pooled, candidate.get("sessionId"))
+                            self._retain_undeleted(pooled, conn)
+                            _write_state(pooled)
+                            _diag("seed", scope, hermes_session_id,
+                                  len(incoming), conn.sid,
+                                  resume_failed=int(bool(
+                                      state and state.get("_resume_failed_sid"))))
+                            with _POOL_COND:
+                                _POOL[key] = pooled
+                                _POOL_RESERVATIONS.discard(key)
+                                reservation = False
+                                insertion_victims = _pool_reap_locked(
+                                    exclude=pooled)
+                                _POOL_COND.notify_all()
+                            seed_result = (answer, reasoning)
+                    finally:
+                        if reservation:
+                            _pool_release_reservation(key)
+            except _StatelessFork:
+                # Create lock released first: a stateless fork prompt
+                # must not block a concurrent main turn for this scope.
+                _create_lock_release(key, create_lock)
+                create_held = False
+                return self._run_prompt(
+                    render_prompt(messages, tools, tool_choice),
+                    model=model, timeout_seconds=timeout_seconds,
+                    effort=effort)
+            except BaseException:
+                release_claim()
+                raise
+            finally:
+                if create_held:
+                    _create_lock_release(key, create_lock)
+            try:
+                _close_victims(insertion_victims)
+            except BaseException:
+                release_claim()
+                raise
+            if seed_result is not None:
+                return seed_result
+        try:
+            pooled.lock.wait(ticket, deadline=wait_deadline,
+                             cancelled=self._cancelled)
+        except BaseException:
+            release_claim()
+            raise
+        ticket = None  # owner now; release() below, not cancel
+        try:
             pooled.busy = True
+            pooled.conn.busy = True
+            pooled.scope = scope
+            if hermes_session_id:
+                pooled.hermes_session_id = hermes_session_id
             pooled.last_used = time.monotonic()
+            self._adopt_conn(pooled.conn)
+            if pooled.candidate_conn is not None:
+                # Adopt the candidate too: its creating client
+                # may be cancelled, which would refuse a later
+                # candidate delete and orphan the session.
+                self._adopt_conn(pooled.candidate_conn)
             try:
                 return self._run_pooled_locked(
-                    pooled, key, model=model, canonical_model=canonical_model,
+                    pooled, key, model=model,
+                    canonical_model=canonical_model,
                     messages=messages, incoming=incoming, tools=tools,
-                    tool_choice=tool_choice, timeout_seconds=timeout_seconds,
-                    effort=effort)
+                    tool_choice=tool_choice,
+                    timeout_seconds=timeout_seconds, effort=effort)
             finally:
                 pooled.busy = False
+                pooled.conn.busy = False
                 pooled.last_used = time.monotonic()
+        finally:
+            pooled.lock.release()
+            release_claim()
 
     def _create_chat_completion(self, *, model=None, messages=None, tools=None, tool_choice=None,
                                 timeout=None, stream=False, **kwargs):
         model = model or DEFAULT_MODEL
-        scope = kwargs.get("hermes_cache_scope_id") or kwargs.get("hermes_session_id")
+        limit = kwargs.get("max_tokens") or kwargs.get("max_completion_tokens")
+        self._max_tokens = limit if isinstance(limit, int) and limit > 0 else None
+        self._last_stop_reason = None
+        cache_scope_id = kwargs.get("hermes_cache_scope_id")
+        hermes_session_id = str(kwargs.get("hermes_session_id") or "")
+        scope = _binding_scope(cache_scope_id, hermes_session_id)
         if scope:
             text, reasoning = self._run_pooled(
                 model=model, messages=messages, tools=tools, tool_choice=tool_choice,
                 timeout_seconds=effective_timeout(timeout),
-                effort=requested_effort(kwargs), scope=str(scope))
+                effort=requested_effort(kwargs), scope=scope,
+                hermes_session_id=hermes_session_id)
         else:
-            # Aux/stateless: no session identity from Hermes, never pooled.
+            # Aux/stateless: Hermes sends neither id, so relation to a
+            # main conversation is unknowable; never guess, never pool.
+            _diag("aux-stateless", None, None, len(messages or []), None)
             prompt = render_prompt(messages, tools, tool_choice)
             text, reasoning = self._run_prompt(prompt, model=model, timeout_seconds=effective_timeout(timeout),
                                                effort=requested_effort(kwargs))
@@ -1030,7 +3072,7 @@ class OpenCodeBridgeClient:
         message = Record(role="assistant", content=content, tool_calls=calls,
                          reasoning=reasoning or None, reasoning_content=reasoning or None, reasoning_details=None)
         result = Record(id="acp_" + uuid.uuid4().hex, object="chat.completion", created=int(time.time()), model=model,
-                        choices=[Record(index=0, message=message, finish_reason="tool_calls" if calls else "stop")], usage=None)
+                        choices=[Record(index=0, message=message, finish_reason="tool_calls" if calls else ("length" if self._last_stop_reason in ("max_tokens", "length") else "stop"))], usage=None)
         if not stream:
             return result
         deltas = [Record(index=index, id=call.id, type="function", function=call.function) for index, call in enumerate(calls)]
