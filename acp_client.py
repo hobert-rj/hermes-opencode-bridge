@@ -4,6 +4,7 @@ The operator selects the OpenCode CLI (or its Windows batch launcher). All host
 work is returned as remote tool calls; this module never executes model tools.
 """
 from collections import deque
+import contextvars
 from contextlib import contextmanager
 import hashlib
 import logging
@@ -546,12 +547,19 @@ def _short_hash(value):
     return hashlib.sha256(repr(value).encode()).hexdigest()[:16]
 
 
+_DIAG_MODE = contextvars.ContextVar("opencode_bridge_diag_mode",
+                                     default=None)
+
+
 def _diag(path, scope=None, session_id=None, incoming=None, sid=None, **extra):
     """Per-turn path diagnostic: decision + hashes/counts only, never
-    transcript content. This is the proof trail for session churn."""
-    _LOG.info("opencode-bridge path=%s pid=%s scope_hash=%s "
+    transcript content. This is the proof trail for session churn.
+    mode= is the client's configured tool protocol, so a log line
+    proves which mode actually ran (env/.env/config route)."""
+    _LOG.info("opencode-bridge path=%s mode=%s pid=%s scope_hash=%s "
               "hermes_session_hash=%s opencode_session_hash=%s incoming=%s %s",
-              path, os.getpid(), _short_hash(scope), _short_hash(session_id),
+              path, extra.pop("mode", None) or _DIAG_MODE.get() or "unknown",
+              os.getpid(), _short_hash(scope), _short_hash(session_id),
               _short_hash(sid), incoming,
               " ".join(f"{k}={str(v).replace(chr(10), ' ').replace(chr(13), ' ')}"
                        for k, v in extra.items()))
@@ -4050,6 +4058,7 @@ class OpenCodeBridgeClient:
 
     def _create_once(self, *, model, messages, tools, tool_choice,
                      timeout, kwargs):
+        _DIAG_MODE.set(self.mode)
         limit = kwargs.get("max_tokens") or kwargs.get("max_completion_tokens")
         self._max_tokens = limit if isinstance(limit, int) and limit > 0 else None
         self._last_stop_reason = None

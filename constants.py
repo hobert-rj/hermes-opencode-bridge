@@ -20,28 +20,120 @@ LEGACY_BASE_URL = "acp://opencode-bridge"
 # native OpenCode tools and registers Hermes tools natively in pooled
 # conversations. "acp" (alias "envelope"): previous ACP envelope
 # protocol for pooled conversations. Envelope is retained either way
-# for aux/stateless/recovery turns. Configure in the Hermes backend
-# environment (restart gateway after changing):
-#   HERMES_OPENCODE_BRIDGE_MODE=companion   # default
-#   HERMES_OPENCODE_BRIDGE_MODE=acp
+# for aux/stateless/recovery turns. Configure (restart gateway after
+# changing), in precedence order:
+#   1. HERMES_OPENCODE_BRIDGE_MODE in the gateway process environment
+#   2. HERMES_OPENCODE_BRIDGE_MODE=acp in the profile's .env
+#      (e.g. ~/.hermes/profiles/<profile>/.env) -- read directly by
+#      the bridge, because a multiplexed gateway serving several
+#      profiles does not put a served profile's .env into os.environ
+#   3. providers.opencode-bridge.mode in the profile's config.yaml:
+#        providers:
+#          opencode-bridge:
+#            mode: acp
 MODE_ENV_VAR = "HERMES_OPENCODE_BRIDGE_MODE"
 DEFAULT_MODE = "companion"
 
 
+def _profile_home_candidates(environ):
+    """Hermes profile homes that may carry this plugin's mode config,
+    most specific first.  The installed plugin path identifies its
+    profile exactly (<home>/plugins/<plugin>/constants.py); a
+    multiplexed gateway's os.environ/HERMES_HOME names the host
+    profile, not necessarily the served one."""
+    import os
+    homes = []
+    here = Path(__file__).resolve()
+    if len(here.parents) > 2 and here.parents[1].name == "plugins":
+        homes.append(here.parents[2])
+    try:
+        from hermes_constants import get_hermes_home, get_hermes_home_override
+        for getter in (get_hermes_home_override, get_hermes_home):
+            try:
+                home = getter()
+            except Exception:
+                home = None
+            if home:
+                homes.append(Path(str(home)))
+    except Exception:
+        pass
+    if environ.get("HERMES_HOME"):
+        homes.append(Path(environ["HERMES_HOME"]))
+    homes.append(Path.home() / ".hermes")
+    seen, unique = set(), []
+    for home in homes:
+        key = str(home)
+        if key not in seen:
+            seen.add(key)
+            unique.append(home)
+    return unique
+
+
+def _mode_from_profile_files(environ):
+    """Mode from profile .env, else config.yaml; None if unset.
+    Reads only the mode key -- profile .env files hold secrets and
+    nothing else in them is touched or logged."""
+    for home in _profile_home_candidates(environ):
+        try:
+            lines = (home / ".env").read_text(
+                encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        found = None
+        for line in lines:
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            key, sep, val = line.partition("=")
+            if sep and key.strip() == MODE_ENV_VAR:
+                found = val.strip().strip("'\"")
+        if found:
+            return found
+    for home in _profile_home_candidates(environ):
+        try:
+            lines = (home / "config.yaml").read_text(
+                encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        # Minimal indentation parse for exactly:
+        # providers: / opencode-bridge: / mode: <value>
+        section = provider = None
+        for line in lines:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip())
+            key, sep, val = line.strip().partition(":")
+            if not sep:
+                continue
+            if indent == 0:
+                section, provider = key, None
+            elif section == "providers" and indent <= 4 and not val.strip():
+                provider = key
+            elif (section == "providers" and provider == PROVIDER
+                    and key == "mode" and val.strip()):
+                return val.strip().strip("'\"")
+    return None
+
+
 def resolve_mode(value=None, environ=None):
     """Canonical mode name: "companion" (default) or "acp".
-    Explicit value wins, else MODE_ENV_VAR from environ/os.environ.
-    An unset/empty environment value means the default; an explicit
-    empty value is invalid (a caller passing "" meant something and
-    silently guessing a tool protocol would reintroduce native-tool
-    confusion or envelope malformation).  Boolean spellings are
-    symmetric: 1/true/on/yes select companion, 0/false/off/no
-    select acp.  Other invalid values raise ValueError."""
+    Explicit value wins, else MODE_ENV_VAR from environ/os.environ,
+    else the profile .env / config.yaml (skipped when a caller passes
+    an explicit environ mapping, for test isolation).  An unset/empty
+    environment value means the default; an explicit empty value is
+    invalid (a caller passing "" meant something and silently
+    guessing a tool protocol would reintroduce native-tool confusion
+    or envelope malformation).  Boolean spellings are symmetric:
+    1/true/on/yes select companion, 0/false/off/no select acp.
+    Other invalid values raise ValueError."""
     import os
     explicit = value is not None
     raw = value
     if raw is None:
-        raw = (environ if environ is not None else os.environ).get(MODE_ENV_VAR)
+        env = environ if environ is not None else os.environ
+        raw = env.get(MODE_ENV_VAR)
+        if not (isinstance(raw, str) and raw.strip()) and environ is None:
+            raw = _mode_from_profile_files(env) or raw
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         if explicit:
             raise ValueError(

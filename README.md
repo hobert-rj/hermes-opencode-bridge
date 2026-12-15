@@ -8,12 +8,22 @@ This is an unofficial community integration, not an OpenCode or Nous Research pr
 
 ## 0.4.0 notes
 
-Tool protocol modes work side by side over the same ACP transport. Default is **companion mode**: a companion plugin inside OpenCode removes native OpenCode tools from the catalog and registers current Hermes tools natively as `hermes_*` with real schemas; the executor parks each call on a loopback endpoint, Hermes approves/executes, and the result resumes the same ACP session/prompt. Catalog removal + free-tier acceptance were proven live on the maintainer machine (28 native tools -> `hermes_echo`, model called it, `echo:proof123`). To use the previous ACP envelope protocol for pooled conversations instead, set in the Hermes backend environment and restart the gateway:
+Tool protocol modes work side by side over the same ACP transport. Default is **companion mode**: a companion plugin inside OpenCode removes native OpenCode tools from the catalog and registers current Hermes tools natively as `hermes_*` with real schemas; the executor parks each call on a loopback endpoint, Hermes approves/executes, and the result resumes the same ACP session/prompt. Catalog removal + free-tier acceptance were proven live on the maintainer machine (28 native tools -> `hermes_echo`, model called it, `echo:proof123`). To use the previous ACP envelope protocol for pooled conversations instead, set the mode in the profile's `.env` (read directly by the bridge — a multiplexed gateway does not put a served profile's `.env` into its process environment) or in `config.yaml`, then restart the gateway:
 
 ```sh
+# ~/.hermes/profiles/<profile>/.env
 HERMES_OPENCODE_BRIDGE_MODE=acp        # envelope protocol
 HERMES_OPENCODE_BRIDGE_MODE=companion  # default, native Hermes tools
 ```
+
+```yaml
+# ~/.hermes/profiles/<profile>/config.yaml
+providers:
+  opencode-bridge:
+    mode: acp
+```
+
+Precedence: gateway process environment, then profile `.env`, then `config.yaml`, then the companion default. Every per-turn diagnostic log line states `mode=companion|acp`, so the log proves which protocol actually ran.
 
 Invalid values fail client creation with a clear error rather than silently guessing a protocol (`1`/`true`/`on`/`yes` also select companion, `0`/`false`/`off`/`no` select acp; an explicit empty value is invalid, an unset/empty environment variable means the default). The envelope path is retained either way for aux/stateless/recovery turns. Switching modes on an existing conversation resumes the same OpenCode session and re-teaches the new tool protocol on the first delta (the taught mode is persisted in the binding, including for candidate sessions); the shared workspace plugin/policy are flipped only after retiring any live opposite-protocol subprocess, so a candidate connection never starts under the other mode's plugin. A model/effort switch arriving with parked tool results finishes that prompt on its original model and configures the switch on the next delta.
 
