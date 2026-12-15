@@ -55,6 +55,75 @@ class ProtocolTests(unittest.TestCase):
     def test_native_tool_tags_do_not_execute_remote_tools(self):
         self.assertEqual(acp.parse_tool_calls("<tool_call>{}</tool_call>", TOOLS)[0], [])
 
+    def test_dsml_wrapped_tool_call_is_repaired(self):
+        tools = TOOLS + [{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}]
+        sample = (
+            "checking dirs\n"
+            "<\uff5cDSML\uff5cinvoke name=\"terminal\">"
+            "{\"id\": \"inspect_workspace_1\", \"type\": \"function\", \"function\": "
+            "{\"name\": \"terminal\", \"arguments\": \"{\\\"command\\\":\\\"ls -la\\\"}\"}}"
+            "</\uff5cDSML\uff5c parameter> </\uff5cDSML\uff5c invoke>")
+        calls, text = acp.parse_tool_calls(sample, tools)
+        self.assertEqual(calls[0].function.name, "terminal")
+        self.assertEqual(json.loads(calls[0].function.arguments), {"command": "ls -la"})
+        self.assertEqual(text, "checking dirs")
+
+    def test_unescaped_arguments_quotes_exact_sample_repaired(self):
+        tools = TOOLS + [{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}]
+        command = ("echo '=== NEW WORKSPACE ==='; ls -la /home/hobert/Projects/agents/shalto 2>&1; "
+                   "echo; echo '=== OLD PROPOSAL DIR ==='; ls -la /home/hobert/shalto-proposal 2>&1; "
+                   "echo; echo '=== PROFILE SKILLS ==='; ls -la /home/hobert/.hermes/profiles/shalto-assistant/ 2>&1")
+        # Exact observed shape: arguments string with unescaped inner
+        # JSON quotes, DSML closing junk instead of envelope close.
+        sample = ('{"id": "inspect_workspace_1", "type": "function", "function": '
+                  '{"name": "terminal", "arguments": "{"command":"' + command + '"}"}}'
+                  "</\uff5cDSML\uff5c parameter> </\uff5cDSML\uff5c invoke>")
+        calls, text = acp.parse_tool_calls(sample, tools)
+        self.assertEqual(text, "")
+        self.assertEqual(calls[0].id, "inspect_workspace_1")
+        self.assertEqual(calls[0].function.name, "terminal")
+        self.assertEqual(json.loads(calls[0].function.arguments), {"command": command})
+
+    def test_unescaped_arguments_unadvertised_tool_rejected(self):
+        sample = (acp.OPEN_TAG +
+                  '{"id":"x","type":"function","function":{"name":"shell","arguments":"{"command":"ls"}"}}'
+                  + acp.CLOSE_TAG)
+        with self.assertRaises(ValueError):
+            acp.parse_tool_calls(sample, TOOLS)
+
+    def test_unescaped_arguments_broken_inner_rejected(self):
+        sample = (acp.OPEN_TAG +
+                  '{"id":"x","type":"function","function":{"name":"check_connection","arguments":"{"status":}"}}'
+                  + acp.CLOSE_TAG)
+        with self.assertRaises(ValueError):
+            acp.parse_tool_calls(sample, TOOLS)
+
+    def test_bare_unescaped_json_prose_does_not_dispatch(self):
+        sample = ('{"id":"x","type":"function","function":'
+                  '{"name":"check_connection","arguments":"{"status":"ok"}"}}')
+        self.assertEqual(acp.parse_tool_calls(sample, TOOLS)[0], [])
+
+    def test_envelope_with_dsml_closing_junk_is_repaired(self):
+        body = {"id": "x1", "type": "function",
+                "function": {"name": "check_connection", "arguments": {"status": "ok"}}}
+        sample = acp.OPEN_TAG + json.dumps(body) + "</\uff5cDSML\uff5c parameter>"
+        calls, _ = acp.parse_tool_calls(sample, TOOLS)
+        self.assertEqual(json.loads(calls[0].function.arguments), {"status": "ok"})
+
+    def test_dsml_unadvertised_tool_is_rejected(self):
+        sample = ("<\uff5cDSML\uff5cinvoke>"
+                  "{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}"
+                  "</\uff5cDSML\uff5c invoke>")
+        with self.assertRaises(ValueError):
+            acp.parse_tool_calls(sample, TOOLS)
+
+    def test_dsml_invalid_arguments_rejected(self):
+        sample = ("<\uff5cDSML\uff5cinvoke>"
+                  "{\"type\":\"function\",\"function\":{\"name\":\"check_connection\",\"arguments\":\"[1]\" }}"
+                  "</\uff5cDSML\uff5c invoke>")
+        with self.assertRaises(ValueError):
+            acp.parse_tool_calls(sample, TOOLS)
+
     def test_unadvertised_tool_is_rejected(self):
         with self.assertRaises(ValueError):
             acp.parse_tool_calls(envelope(name="shell"), TOOLS)
@@ -235,6 +304,17 @@ class StdioTests(unittest.TestCase):
         result = self.complete(self.use("tool"), tools=TOOLS)
         self.assertEqual(result.choices[0].finish_reason, "tool_calls")
         self.assertEqual(result.choices[0].message.tool_calls[0].function.name, "check_connection")
+
+    def test_thought_chunks_stay_out_of_content(self):
+        message = self.complete(self.use("thought")).choices[0].message
+        self.assertEqual(message.content, "FAKE_ACP_OK")
+        self.assertEqual(message.reasoning_content, "private planning")
+
+    def test_planning_prose_around_tool_call_moves_to_reasoning(self):
+        message = self.complete(self.use("thinking-tool"), tools=TOOLS).choices[0].message
+        self.assertEqual(message.content, "")
+        self.assertEqual(message.tool_calls[0].function.name, "check_connection")
+        self.assertIn("I should check the workspace first", message.reasoning_content)
 
     def test_stream_shape_has_unknown_usage(self):
         result = self.complete(self.use(), stream=True)

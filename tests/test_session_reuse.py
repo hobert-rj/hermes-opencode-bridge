@@ -317,9 +317,9 @@ class WorkspaceIsolationTests(unittest.TestCase):
     def test_data_home_platforms(self):
         env = {"HOME": "/home/u", "USERPROFILE": r"C:\Users\u",
                "LOCALAPPDATA": r"C:\Users\u\AppData\Local"}
-        # _bridge_data_home joins with the host os.path, so on a Windows
-        # runner the linux/darwin cases come back with backslashes.
-        # Normalize separators; the layout is what is being tested.
+        # _bridge_data_home uses target-platform path semantics
+        # (posixpath/ntpath), not host os.path, so results are identical
+        # on any runner. Normalize separators for the win32 case only.
         def norm(path):
             return path.replace("\\", "/")
         self.assertEqual(norm(acp._bridge_data_home({**env, "XDG_DATA_HOME": "/xdg"}, "linux")),
@@ -328,8 +328,11 @@ class WorkspaceIsolationTests(unittest.TestCase):
                          "/home/u/.local/share/opencode-bridge")
         self.assertEqual(norm(acp._bridge_data_home(env, "darwin")),
                          "/home/u/Library/Application Support/opencode-bridge")
-        self.assertTrue(acp._bridge_data_home(env, "win32").endswith("opencode-bridge"))
-        self.assertIn("AppData", acp._bridge_data_home(env, "win32"))
+        self.assertEqual(norm(acp._bridge_data_home(env, "win32")),
+                         "C:/Users/u/AppData/Local/opencode-bridge")
+        self.assertEqual(norm(acp._bridge_data_home(
+            {**env, "XDG_DATA_HOME": r"C:\xdg"}, "win32")),
+            "C:/xdg/opencode-bridge")
         # Relative XDG is invalid per spec; fall back to home-tree path.
         self.assertEqual(norm(acp._bridge_data_home({**env, "XDG_DATA_HOME": "rel"}, "linux")),
                          "/home/u/.local/share/opencode-bridge")

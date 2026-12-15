@@ -112,6 +112,10 @@ for line in sys.stdin:
             text = ""
         if SCENARIO == "tool":
             text = '<hermes_tool_call>{"id":"fake-call","type":"function","function":{"name":"check_connection","arguments":"{\\"status\\":\\"ok\\"}"}}</hermes_tool_call>'
+        if SCENARIO == "thought":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "private planning"}}}})
+        if SCENARIO == "thinking-tool":
+            text = 'I should check the workspace first, then inspect files.\n<hermes_tool_call>{"id":"fake-call","type":"function","function":{"name":"check_connection","arguments":"{\\"status\\":\\"ok\\"}"}}</hermes_tool_call>'
         if text:
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
         result = {"stopReason": "end_turn"}

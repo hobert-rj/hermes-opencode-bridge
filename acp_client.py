@@ -7,7 +7,9 @@ from contextlib import contextmanager
 import hashlib
 import json
 import math
+import ntpath
 import os
+import posixpath
 import re
 import queue
 import shutil
@@ -29,7 +31,8 @@ CONTRACT = (
     "All tools described below are REMOTE Hermes tools. To request one, emit ONLY "
     '<hermes_tool_call>{"id":"unique_call_id","type":"function","function":'
     '{"name":"tool_name","arguments":"{...}"}}</hermes_tool_call> as your final TEXT response. '
-    "arguments must be a JSON object encoded as a JSON string. Stop after requesting the tool; "
+    "arguments must be a JSON object encoded as a JSON string. The envelope must be your ENTIRE "
+    "response: no reasoning, planning, or narration text before or after it. Stop after requesting the tool; "
     "Hermes executes it AFTER your response and supplies the result in the next transcript. "
     "Do NOT use native OpenCode tools, shell, files, skills, or subagents: those are blocked. "
     "A blocked native tool does not mean the corresponding remote Hermes tool is unavailable. "
@@ -104,16 +107,21 @@ def _bridge_data_home(env=None, platform=None):
     """
     env = os.environ if env is None else env
     platform = sys.platform if platform is None else platform
+    # Path semantics must follow the target platform, not the host
+    # running this code: host os.path is ntpath on Windows, where
+    # (Python >= 3.13) isabs("/xdg") is False, which would wrongly
+    # reject an absolute POSIX XDG_DATA_HOME for a linux/darwin target.
+    path = ntpath if platform.startswith("win") else posixpath
     xdg = env.get("XDG_DATA_HOME", "")
-    if xdg and os.path.isabs(xdg):
-        return os.path.join(xdg, "opencode-bridge")
+    if xdg and path.isabs(xdg):
+        return path.join(xdg, "opencode-bridge")
     home = env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~")
     if platform.startswith("win"):
-        base = env.get("LOCALAPPDATA") or env.get("APPDATA") or os.path.join(home, "AppData", "Local")
-        return os.path.join(base, "opencode-bridge")
+        base = env.get("LOCALAPPDATA") or env.get("APPDATA") or path.join(home, "AppData", "Local")
+        return path.join(base, "opencode-bridge")
     if platform == "darwin":
-        return os.path.join(home, "Library", "Application Support", "opencode-bridge")
-    return os.path.join(home, ".local", "share", "opencode-bridge")
+        return path.join(home, "Library", "Application Support", "opencode-bridge")
+    return path.join(home, ".local", "share", "opencode-bridge")
 
 
 def effective_timeout(value):
@@ -276,8 +284,8 @@ def render_delta(messages, tools=None, tool_choice=None):
     live in the session; only new messages travel. Updated tool schemas
     travel only when they changed; tool_choice is per-call."""
     parts = ["Continue the same Hermes conversation. Remote tool protocol unchanged: "
-             "emit <hermes_tool_call> envelope as final TEXT to request a Hermes tool; "
-             "native OpenCode tools stay blocked."]
+             "emit <hermes_tool_call> envelope as your ENTIRE final TEXT to request a Hermes tool, "
+             "with no reasoning/planning/narration text around it; native OpenCode tools stay blocked."]
     if tools is not None:
         parts.append("Updated remote Hermes tools (OpenAI function schemas):\n" + json.dumps(tools, ensure_ascii=False))
     if tool_choice is not None:
@@ -295,33 +303,148 @@ def render_delta(messages, tools=None, tool_choice=None):
     return "\n\n".join(parts)
 
 
+# Some models emit DSML-style wrappers (e.g. <｜DSML｜invoke ...> JSON
+# </｜DSML｜parameter>) instead of the Hermes envelope, or mangle the
+# closing tag. Repair only when a wrapper marker is present and the JSON
+# body validates against advertised tools; bare JSON in prose never runs.
+_DSML_MARKER = re.compile(r"<[^>\n]{0,80}DSML[^>\n]{0,80}>", re.IGNORECASE)
+_CLOSING_JUNK = re.compile(
+    r"(?:\s*</?[^>\n]{0,80}(?:DSML|parameter|invoke|function_calls|tool_call)[^>\n]{0,80}>)+",
+    re.IGNORECASE)
+
+
+def _decode_arguments(arguments):
+    if isinstance(arguments, dict):
+        return arguments
+    if isinstance(arguments, str):
+        text = arguments.strip()
+        try:
+            return json.loads(text)
+        except ValueError:
+            decoded, _ = json.JSONDecoder().raw_decode(text)
+            return decoded
+    return arguments
+
+
+def _repair_unescaped_arguments(text, body_start):
+    """Repair a wrapper body whose arguments string contains unescaped
+    inner JSON quotes, e.g. "arguments": "{"command":"ls"}" — invalid
+    outer JSON, but the inner object itself is well-formed. Extract
+    id/type/name from before the arguments key, raw-decode only the
+    inner object, and require a clean wrapper tail after it. Returns
+    (body, end) or None; caller still validates tool/advertising."""
+    segment = text[body_start:]
+    key = re.search(r'"arguments"\s*:\s*"?\s*\{', segment)
+    if not key:
+        return None
+    head = segment[:key.start()]
+    name = re.search(r'"name"\s*:\s*"([^"]+)"', head)
+    if not name:
+        return None
+    type_match = re.search(r'"type"\s*:\s*"([^"]+)"', head)
+    if type_match and type_match.group(1) != "function":
+        return None
+    id_match = re.search(r'"id"\s*:\s*"([^"]*)"', head)
+    inner_start = body_start + key.end() - 1
+    try:
+        arguments, consumed = json.JSONDecoder().raw_decode(text[inner_start:])
+    except ValueError:
+        return None
+    if not isinstance(arguments, dict):
+        return None
+    end = inner_start + consumed
+    tail = re.match(r'\s*"?\s*(?:\}\s*){0,2}', text[end:])
+    end += tail.end()
+    body = {"type": "function",
+            "function": {"name": name.group(1), "arguments": arguments}}
+    if id_match:
+        body["id"] = id_match.group(1)
+    return body, end
+
+
 def parse_tool_calls(text, tools=None, tool_choice=None):
     allowed = {item["function"]["name"] for item in tools or []
                if isinstance(item, dict) and isinstance(item.get("function"), dict)
                and isinstance(item["function"].get("name"), str)}
     calls, prose, cursor, seen = [], [], 0, set()
     while True:
-        start = text.find(OPEN_TAG, cursor)
-        if start < 0:
+        open_at = text.find(OPEN_TAG, cursor)
+        dsml = _DSML_MARKER.search(text, cursor)
+        dsml_at = dsml.start() if dsml else -1
+        # Closing-only DSML junk after a bare body (no opening marker)
+        # is still a wrapper signal: body starts at the last call-shaped
+        # object before the junk. Bare JSON without junk never reaches
+        # here, so prose JSON still cannot dispatch.
+        if dsml and text[dsml_at:dsml_at + 2] == "</":
+            bodies = list(re.finditer(r'\{\s*"(?:id|type|name|function)"\s*:',
+                                      text[cursor:dsml_at]))
+            for match in bodies:
+                candidate = cursor + match.start()
+                try:
+                    json.JSONDecoder().raw_decode(text[candidate:])
+                    dsml_at = candidate
+                    break
+                except ValueError:
+                    if _repair_unescaped_arguments(text, candidate) is not None:
+                        dsml_at = candidate
+                        break
+            else:
+                if bodies:
+                    dsml_at = cursor + bodies[-1].start()
+        candidates = [(pos, kind) for pos, kind in
+                      ((open_at, "envelope"), (dsml_at, "dsml")) if pos >= 0]
+        if not candidates:
             prose.append(text[cursor:])
             break
+        start, kind = min(candidates)
         prose.append(text[cursor:start])
-        body_start = start + len(OPEN_TAG)
+        if kind == "envelope":
+            body_start = start + len(OPEN_TAG)
+        elif text[start:start + 1] == "{":
+            body_start = start
+        else:
+            brace = text.find("{", start)
+            if brace < 0:
+                raise ValueError("Incomplete remote tool-call envelope; no tool was dispatched")
+            body_start = brace
         body_start += len(text[body_start:]) - len(text[body_start:].lstrip())
-        body, consumed = json.JSONDecoder().raw_decode(text[body_start:])
-        end = body_start + consumed
-        end += len(text[end:]) - len(text[end:].lstrip())
-        if not text.startswith(CLOSE_TAG, end):
-            raise ValueError("Incomplete remote tool-call envelope; no tool was dispatched")
+        try:
+            body, consumed = json.JSONDecoder().raw_decode(text[body_start:])
+            end = body_start + consumed
+        except ValueError:
+            repaired = _repair_unescaped_arguments(text, body_start)
+            if repaired is None:
+                raise ValueError("Incomplete remote tool-call envelope; no tool was dispatched") from None
+            body, end = repaired
+        rest = text[end:]
+        stripped = rest.lstrip()
+        end += len(rest) - len(stripped)
+        if text.startswith(CLOSE_TAG, end):
+            end += len(CLOSE_TAG)
+        else:
+            junk = _CLOSING_JUNK.match(text, end)
+            if junk:
+                end = junk.end()
+            elif kind == "envelope" and stripped:
+                # Complete JSON but unrecognised trailing content where the
+                # closing tag belongs: refuse rather than guess.
+                raise ValueError("Incomplete remote tool-call envelope; no tool was dispatched")
+            # EOF right after complete JSON (truncated close) or DSML
+            # wrapper: body validation below decides.
         function = body.get("function") if isinstance(body, dict) else None
-        if not isinstance(body, dict) or body.get("type") != "function" or not isinstance(function, dict) or function.get("name") not in allowed:
+        if not isinstance(function, dict) and isinstance(body, dict) and isinstance(body.get("name"), str):
+            function = {"name": body["name"], "arguments": body.get("arguments", "{}")}
+        if (not isinstance(body, dict) or body.get("type") not in (None, "function")
+                or not isinstance(function, dict) or function.get("name") not in allowed):
             raise ValueError("Unadvertised or invalid remote tool call; no tool was dispatched")
         if tool_choice == "none":
             raise ValueError("Remote tool call violates tool_choice=none")
         if isinstance(tool_choice, dict) and function["name"] != (tool_choice.get("function") or {}).get("name"):
             raise ValueError("Remote tool call violates the selected function")
-        arguments = function.get("arguments", "{}")
-        decoded = json.loads(arguments) if isinstance(arguments, str) else arguments
+        try:
+            decoded = _decode_arguments(function.get("arguments", "{}"))
+        except ValueError:
+            raise ValueError("Remote tool arguments must be a JSON object") from None
         if not isinstance(decoded, dict):
             raise ValueError("Remote tool arguments must be a JSON object")
         call_id = body.get("id", "acp_" + uuid.uuid4().hex)
@@ -330,7 +453,7 @@ def parse_tool_calls(text, tools=None, tool_choice=None):
         seen.add(call_id)
         calls.append(Record(id=call_id, type="function", call_id=call_id, response_item_id=None,
                             function=Record(name=function["name"], arguments=json.dumps(decoded, ensure_ascii=False))))
-        cursor = end + len(CLOSE_TAG)
+        cursor = end
     return calls, "\n".join(part.strip() for part in prose if part.strip())
 
 
@@ -897,6 +1020,13 @@ class OpenCodeBridgeClient:
             text, reasoning = self._run_prompt(prompt, model=model, timeout_seconds=effective_timeout(timeout),
                                                effort=requested_effort(kwargs))
         calls, content = parse_tool_calls(text, tools, tool_choice)
+        if calls and content:
+            # Contract says envelope-only; prose around it is planning/
+            # narration the model leaked as message text. Keep it out of
+            # assistant content (shown + replayed in history); preserve
+            # it as reasoning instead of dropping it.
+            reasoning = (reasoning + "\n" + content).strip() if reasoning else content
+            content = ""
         message = Record(role="assistant", content=content, tool_calls=calls,
                          reasoning=reasoning or None, reasoning_content=reasoning or None, reasoning_details=None)
         result = Record(id="acp_" + uuid.uuid4().hex, object="chat.completion", created=int(time.time()), model=model,
