@@ -10,13 +10,6 @@
       "effect": "deny"
     }
   ],
-  "permissions": [
-    {
-      "action": "*",
-      "resource": "*",
-      "effect": "deny"
-    }
-  ],
   "compaction": {
     "auto": false,
     "background": false

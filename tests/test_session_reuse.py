@@ -286,8 +286,9 @@ class WorkspaceIsolationTests(unittest.TestCase):
             self.assertEqual(len(parts[-2]), 12)   # profile hash
             self.assertEqual(len(parts[-1]), 16)   # scope hash
             config = json.loads((Path(cwd) / "opencode.json").read_text())
-            self.assertIn({"action": "*", "resource": "*", "effect": "deny"},
-                          config["permissions"])
+            self.assertIn({"action": "tool.use", "resource": "*", "effect": "deny"},
+                          config["policies"])
+            self.assertNotIn("permissions", config)
         self.assertEqual(Path(cwds[0]).parent, Path(cwds[1]).parent)
         # Idle reap deletes ACP sessions and removes workspaces.
         for pooled in acp._POOL.values():
