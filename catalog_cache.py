@@ -176,13 +176,14 @@ def _cache_records():
     return []
 
 
-def model_catalog(command=None, cwd=None, timeout=20.0):
-    """({"provider/model": context_window},
-        {"provider/model": {"input": [...], "output": [...]}})
+def model_catalog_sources(command=None, cwd=None, timeout=20.0):
+    """(windows, modalities, api_modalities), canonical-keyed.
 
-    One pass over both sources: CLI catalog cache filling gaps,
-    server API winning per model (it reflects the connected
-    account's actual free/paid variants)."""
+    ``api_modalities`` is only what the server API itself listed
+    (connected providers' actual models); the merged modalities also
+    fill gaps from the CLI catalog cache, which names models the
+    account may not currently be offered. Callers picking a model to
+    prompt (aux vision) must prefer the API list."""
     windows, modalities = {}, {}
     for model, provider_hint in _cache_records():
         canonical = _record_id(model, provider_hint)
@@ -194,10 +195,23 @@ def model_catalog(command=None, cwd=None, timeout=20.0):
         found = _modalities_of(model)
         if found:
             modalities[canonical] = found
+    api_modalities = {}
     payload = _api_payload(command, cwd, timeout)
     if payload is not None:
         windows.update(parse_model_list(payload))
-        modalities.update(parse_model_modalities(payload))
+        api_modalities = parse_model_modalities(payload)
+        modalities.update(api_modalities)
+    return windows, modalities, api_modalities
+
+
+def model_catalog(command=None, cwd=None, timeout=20.0):
+    """({"provider/model": context_window},
+        {"provider/model": {"input": [...], "output": [...]}})
+
+    One pass over both sources: CLI catalog cache filling gaps,
+    server API winning per model (it reflects the connected
+    account's actual free/paid variants)."""
+    windows, modalities, _api = model_catalog_sources(command, cwd, timeout)
     return windows, modalities
 
 

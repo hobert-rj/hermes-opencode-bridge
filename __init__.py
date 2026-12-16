@@ -7,8 +7,8 @@ import time
 from providers import register_provider
 from providers.base import OMIT_TEMPERATURE, ProviderProfile
 
-from .catalog_cache import model_catalog, modality_supported
-from .constants import BASE_URL, LEGACY_BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WINDOW, DEFAULT_MODEL, DISPLAY_NAME, FALLBACK_MODELS, MODEL_REASONING_EFFORTS, PROVIDER, VERSION, is_free_model_id, normalize_model_id as _normalize, opencode_command
+from .catalog_cache import model_catalog, model_catalog_sources, modality_supported
+from .constants import BASE_URL, LEGACY_BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WINDOW, DEFAULT_MODEL, DISPLAY_NAME, FALLBACK_MODELS, MODEL_REASONING_EFFORTS, PROVIDER, VERSION, decode_model_id, encode_model_id, is_free_model_id, normalize_model_id as _normalize, opencode_command
 
 
 # Live catalog cache, filled by fetch_models/discover_models reading the
@@ -18,6 +18,112 @@ from .constants import BASE_URL, LEGACY_BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WI
 _LIVE = {"models": None, "efforts": {}, "labels": {}, "contexts": {}, "modalities": {}, "at": 0.0, "command": None}
 _LIVE_TTL = 600.0
 _REFRESH_LOCK = threading.Lock()
+
+# Capability seed: context/modalities read from the catalog records
+# alone (`opencode api model.list` + CLI catalog cache), WITHOUT the
+# ACP discovery session _refresh_live spawns. Hermes decides native
+# vs describe image routing from profile.model_capabilities before
+# any picker/fetch/probe runs in a cold CLI process, so a declaration
+# that only _refresh_live populates arrives too late and every image
+# detours through vision_analyze. Seeding is lazy (first capability
+# access), TTL-cached, and negative-cached when the catalog is empty.
+_SEED = {"at": 0.0, "command": None, "windows": {}, "modalities": {},
+         "api_modalities": {}}
+_SEED_LOCK = threading.Lock()
+_SEEDING = threading.local()
+
+
+def _seed_fresh():
+    ttl = _LIVE_TTL if (_SEED["windows"] or _SEED["modalities"]) else 60.0
+    return (_SEED["at"] > 0.0
+            and _SEED.get("command") == opencode_command()
+            and time.monotonic() - _SEED["at"] <= ttl)
+
+
+def _apply_catalog_capabilities(encoded_models):
+    """Declare context/vision/modalities for encoded model ids from
+    the seeded catalog. Unknown (absent from catalog records) OMITS
+    supports_vision instead of declaring False."""
+    if not _SEED["windows"] and not _SEED["modalities"]:
+        return  # catalog unreachable: keep any previous declaration
+    owner = globals().get("profile")
+    for encoded in encoded_models:
+        if not encoded:
+            continue
+        canonical = decode_model_id(encoded)
+        if not canonical:
+            continue
+        declared = _SEED["modalities"].get(canonical)
+        if declared:
+            _LIVE["modalities"][encoded] = declared
+        window = _SEED["windows"].get(canonical)
+        if window:
+            _LIVE["contexts"][encoded] = window
+        if owner is None:
+            continue
+        # dict.get, not .get: seeding must not re-enter itself.
+        capabilities = dict(dict.get(owner.model_capabilities, encoded)
+                            or {})
+        if window:
+            capabilities["context_window"] = window
+        vision = modality_supported((declared or {}).get("input"), "image")
+        if vision is None:
+            capabilities.pop("supports_vision", None)
+            capabilities.pop("input_modalities", None)
+            capabilities.pop("output_modalities", None)
+        else:
+            capabilities["supports_vision"] = vision
+            capabilities["input_modalities"] = list(
+                declared.get("input") or [])
+            capabilities["output_modalities"] = list(
+                declared.get("output") or [])
+        dict.__setitem__(owner.model_capabilities, encoded, capabilities)
+
+
+def _ensure_capability_seed(model=None, timeout=10.0):
+    """Seed catalog capabilities once per TTL; apply to `model`
+    (any accepted id form) plus the fallback snapshot. Never raises:
+    an unreachable catalog leaves capabilities unknown, exactly the
+    pre-seed behaviour. No ACP session, no prompt, no quota."""
+    if getattr(_SEEDING, "active", False):
+        return
+    encoded = _normalize(model) if model else None
+    if _seed_fresh():
+        _apply_catalog_capabilities([encoded, *FALLBACK_MODELS])
+        return
+    with _SEED_LOCK:
+        if _seed_fresh():
+            _apply_catalog_capabilities([encoded, *FALLBACK_MODELS])
+            return
+        _SEEDING.active = True
+        try:
+            windows, modalities, api_modalities = model_catalog_sources(
+                opencode_command(), str(WORKSPACE), timeout=timeout)
+        except Exception:
+            windows, modalities, api_modalities = {}, {}, {}
+        finally:
+            _SEEDING.active = False
+        _SEED.update(at=time.monotonic(), command=opencode_command(),
+                     windows=windows, modalities=modalities,
+                     api_modalities=api_modalities)
+        _apply_catalog_capabilities([encoded, *FALLBACK_MODELS])
+
+
+class _LiveCapabilities(dict):
+    """model_capabilities that seeds itself on exact-model access.
+
+    Hermes' one plugin seam for per-model capability is reading this
+    dict (`agent.models_dev._provider_model_capabilities` does
+    ``profile.model_capabilities.get(model, {})``); there is no
+    callback hook before image routing. Seeding on `.get` is what
+    makes the live declaration exist in a cold process. Iteration
+    does not seed (picker/badge scans must not spawn the catalog
+    read per row; the first exact get already seeded)."""
+
+    def get(self, key, default=None):
+        _ensure_capability_seed(key)
+        encoded = _normalize(key) or key
+        return dict.get(self, encoded, dict.get(self, key, default))
 
 
 def _reasoning_efforts(model):
@@ -86,6 +192,15 @@ class OpenCodeBridgeProfile(ProviderProfile):
             _LIVE.update(models=models, efforts=efforts, labels=labels,
                          contexts=contexts, modalities=modalities,
                          at=time.monotonic(), command=opencode_command())
+            # The refresh just read the same catalog records; mark
+            # the capability seed fresh so the .get calls below (and
+            # image routing after) do not re-read it.
+            _SEED.update(
+                at=time.monotonic(), command=opencode_command(),
+                windows=windows, modalities=all_modalities,
+                api_modalities={decode_model_id(m): all_modalities[
+                    decode_model_id(m)] for m in models
+                    if decode_model_id(m) in all_modalities})
             # Keep Hermes' capability catalog truthful: context window
             # from OpenCode's server API / catalog cache (free/paid
             # variants differ), conservative fallback only when unknown;
@@ -223,12 +338,24 @@ class OpenCodeBridgeProfile(ProviderProfile):
     def default_vision_model(self):
         """Known image-capable FREE model from the live catalog, or
         None. Never silently paid; unknown modalities never count
-        as vision-capable."""
+        as vision-capable. Seeds from catalog records first: aux
+        vision resolution runs in cold processes where no picker
+        refresh has populated _LIVE yet. Candidates come from the
+        server API list when it answered (models actually offered);
+        the cache-filled merged catalog is only the fallback."""
+        _ensure_capability_seed()
         models = _LIVE["models"] or []
         candidates = [m for m in models if is_free_model_id(m)
                       and modality_supported(
                           (_LIVE["modalities"].get(m) or {}).get("input"),
                           "image") is True]
+        if not candidates:
+            source = _SEED["api_modalities"] or _SEED["modalities"]
+            candidates = [encode_model_id(canonical)
+                          for canonical, declared in source.items()
+                          if is_free_model_id(canonical)
+                          and modality_supported(
+                              declared.get("input"), "image") is True]
         if DEFAULT_MODEL in candidates:
             return DEFAULT_MODEL
         return candidates[0] if candidates else None
@@ -266,6 +393,13 @@ class OpenCodeBridgeProfile(ProviderProfile):
 
     def invalidate_catalog_cache(self):
         _LIVE.update(models=None, efforts={}, labels={}, contexts={}, modalities={}, at=0.0, command=None)
+        _SEED.update(at=0.0, command=None, windows={}, modalities={},
+                     api_modalities={})
+        for capabilities in dict.values(self.model_capabilities):
+            if isinstance(capabilities, dict):
+                capabilities.pop("supports_vision", None)
+                capabilities.pop("input_modalities", None)
+                capabilities.pop("output_modalities", None)
 
     def external_auth_evidence(self):
         status = self.setup_status()
@@ -282,6 +416,7 @@ class OpenCodeBridgeProfile(ProviderProfile):
         encoded = _normalize(model)
         if not encoded:
             return None
+        _ensure_capability_seed(encoded)
         return _LIVE["contexts"].get(encoded, FALLBACK_CONTEXT_WINDOW)
 
 
@@ -296,6 +431,12 @@ profile = OpenCodeBridgeProfile(
     process_args=("acp",),
     process_command_env_vars=("HERMES_OPENCODE_ACP_COMMAND",),
     supports_health_check=False,
+    # Provider-wide supports_vision declares tool-result images, NOT
+    # user attachments (Hermes image routing deliberately ignores it
+    # and reads per-model model_capabilities). The parked companion
+    # executor returns text only, so tool-result pixels cannot enter
+    # a running prompt: both stay False, vision_analyze aux-routes,
+    # and user attachments go native per-model where declared.
     supports_vision=False,
     supports_vision_tool_messages=False,
     fixed_temperature=OMIT_TEMPERATURE,
@@ -313,6 +454,10 @@ profile = OpenCodeBridgeProfile(
         "reasoning_efforts": list(MODEL_REASONING_EFFORTS.get(model) or ()),
     } for model in FALLBACK_MODELS},
 )
+# Lazy-seeding capability dict: first exact-model access reads the
+# catalog records so supports_vision exists before Hermes routes an
+# image in a cold process (see _LiveCapabilities).
+profile.model_capabilities = _LiveCapabilities(profile.model_capabilities)
 # Fields newer Hermes added after this plugin's first release. Assigned
 # after construction so the same plugin still imports on Hermes versions
 # whose ProviderProfile does not declare them yet.

@@ -360,10 +360,57 @@ class ProfileVisionTests(unittest.TestCase):
         self.assertEqual(profile.resolve_aux_model(vision=True),
                          "opencode__deepseek-v4.1-flash-free")
         # No known free image model -> "" (aggregator fallback),
-        # never the paid/unknown one.
+        # never the paid/unknown one. Seed marked fresh-empty so
+        # default_vision_model does not read the real catalog here.
         module._LIVE["modalities"] = {}
+        module._SEED.update(at=module.time.monotonic(),
+                            command=module.opencode_command(),
+                            windows={}, modalities={}, api_modalities={})
         self.assertIsNone(profile.default_vision_model())
         self.assertEqual(profile.resolve_aux_model(vision=True), "")
+
+    def test_cold_capability_get_seeds_vision_before_routing(self):
+        # Hermes image routing in a cold CLI process reads
+        # profile.model_capabilities.get(encoded_model) with no
+        # picker/fetch refresh first. That access must seed the
+        # live declaration, or DeepSeek images detour to describe.
+        module = load_profile_module()
+        calls = []
+
+        def fake_sources(command, cwd, timeout=20.0):
+            calls.append(command)
+            modalities = {
+                "opencode/deepseek-v4.1-flash-free":
+                    {"input": ["text", "image"], "output": ["text"]},
+                "opencode/nemotron-3.5-lightning-free":
+                    {"input": ["text"], "output": ["text"]},
+            }
+            windows = {"opencode/deepseek-v4.1-flash-free": 200000}
+            return windows, modalities, modalities
+
+        module.model_catalog_sources = fake_sources
+        profile = module.profile
+        self.assertEqual(module._LIVE["models"], None)  # cold
+        caps = profile.model_capabilities.get(
+            "opencode__deepseek-v4.1-flash-free", {})
+        self.assertIs(caps.get("supports_vision"), True)
+        self.assertEqual(caps.get("context_window"), 200000)
+        self.assertEqual(caps.get("input_modalities"),
+                         ["text", "image"])
+        # Text-only declares False; canonical slash form resolves
+        # to the same encoded declaration.
+        caps = profile.model_capabilities.get(
+            "opencode/nemotron-3.5-lightning-free", {})
+        self.assertIs(caps.get("supports_vision"), False)
+        # Unknown model: no declaration invented.
+        caps = profile.model_capabilities.get(
+            "opencode__no-such-model-free", {})
+        self.assertNotIn("supports_vision", caps)
+        # Aux vision also works cold, from the API list.
+        self.assertEqual(profile.default_vision_model(),
+                         "opencode__deepseek-v4.1-flash-free")
+        # One catalog read per TTL, not per access.
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":
