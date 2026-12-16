@@ -1,6 +1,7 @@
 """Synthetic ACP server for offline tests. Never calls a model or reads user data."""
 import io
 import os
+import queue
 import uuid
 import json
 import subprocess
@@ -16,6 +17,7 @@ for stream in (sys.stdin, sys.stdout):
 SCENARIO = sys.argv[1] if len(sys.argv) > 1 else "normal"
 MODEL = "opencode/deepseek-v4.1-flash-free"
 values = {"mode": "plan", "model": "openai/paid-test-only", "effort": "default"}
+PROMPTS_SEEN = 0
 child = None
 if SCENARIO == "descendant":
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
@@ -33,6 +35,27 @@ def log(record):
 def send(message):
     print(json.dumps(message), flush=True)
 
+
+# Single stdin reader for the whole process lifetime: every frame
+# (main loop, slow-prompt cancel wait, server-request replies) is
+# consumed from this queue.  A per-prompt reader thread stole
+# subsequent frames from the main loop after a cancel, so the
+# next prompt on the same subprocess was never seen.
+_frames = queue.Queue()
+def _stdin_reader():
+    for line in sys.stdin:
+        _frames.put(line)
+    _frames.put(None)
+threading.Thread(target=_stdin_reader, daemon=True).start()
+
+_pending = []
+def next_frame(timeout=None):
+    if timeout is None and _pending:
+        return _pending.pop(0)
+    try:
+        return _frames.get(timeout=timeout)
+    except queue.Empty:
+        return ""
 
 def config():
     return [
@@ -67,7 +90,10 @@ def companion_call(call_id, name, arguments, session_id):
         payload = json.loads(response.read())
         return json.dumps(payload) if payload.get("content") else payload["output"]
 
-for line in sys.stdin:
+while True:
+    line = next_frame()
+    if line is None:
+        break
     request = json.loads(line)
     method, rid = request.get("method"), request.get("id")
     if method == "initialize":
@@ -112,6 +138,7 @@ for line in sys.stdin:
              "configId": params["configId"], "value": params["value"]})
         result = {"configOptions": config()}
     elif method == "session/prompt":
+        PROMPTS_SEEN += 1
         log({"event": "prompt", "session": request["params"]["sessionId"],
              "chars": len(request["params"]["prompt"][0]["text"]),
              "text": request["params"]["prompt"][0]["text"],
@@ -120,31 +147,35 @@ for line in sys.stdin:
                          "data_len": len(b.get("data") or (b.get("resource") or {}).get("blob") or ""),
                          "uri": b.get("uri")}
                         for b in request["params"]["prompt"][1:]]})
+        if SCENARIO == "slow-output":
+            # Observed output (thought + partial text), then block
+            # like slow: steering recovery may delta only the
+            # correction, admission was acked.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": request["params"]["sessionId"], "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "working"}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": request["params"]["sessionId"], "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial answer"}}}})
+            SCENARIO = "slow"
         if SCENARIO == "slow":
-            # Block like a long prompt, but read/log a session/cancel
-            # frame if one arrives (POSIX select; Windows sleeps).
-            if os.name == "posix":
-                import select
-                deadline = time.monotonic() + 30
-                cancelled = False
-                while time.monotonic() < deadline:
-                    ready, _, _ = select.select(
-                        [sys.stdin], [], [], 0.1)
-                    if not ready:
-                        continue
-                    line = sys.stdin.readline()
-                    if not line:
-                        sys.exit(0)
-                    frame = json.loads(line)
-                    if frame.get("method") == "session/cancel":
-                        log({"event": "session/cancel",
-                             "session": frame["params"].get("sessionId")})
-                        cancelled = True
-                        break
-                if cancelled:
+            # Block like a long prompt; consume frames from the
+            # process-wide queue (logs session/cancel on every
+            # platform; select on stdin is POSIX-only).  Frames
+            # after the cancel stay queued for the main loop.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                line = next_frame(timeout=0.1)
+                if line == "":
                     continue
-            else:
-                time.sleep(30)
+                if line is None:
+                    sys.exit(0)
+                frame = json.loads(line)
+                if frame.get("method") == "session/cancel":
+                    log({"event": "session/cancel",
+                         "session": frame["params"].get("sessionId")})
+                    break
+                # Unexpected frame while slow: stash it for the
+                # main loop (in order) and keep waiting for cancel;
+                # never steal/drop a later prompt frame.
+                _pending.append(line)
+            continue
         if SCENARIO == "exit":
             sys.exit(3)
         if SCENARIO == "fork-prompt-error" and request["params"]["sessionId"].endswith("-fork"):
@@ -160,21 +191,35 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "native read"}}})
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "status": "failed"}}})
             send({"jsonrpc": "2.0", "id": "server-perm", "method": "session/request_permission", "params": {}})
-            reply = json.loads(sys.stdin.readline())
+            reply = json.loads(next_frame())
             assert reply["result"]["outcome"]["outcome"] == "cancelled"
         if SCENARIO == "denied-requests":
             for index, operation in enumerate(("session/request_permission", "fs/read_text_file", "fs/write_text_file", "terminal/create")):
                 send({"jsonrpc": "2.0", "id": "server-" + str(index), "method": operation, "params": {}})
-                reply = json.loads(sys.stdin.readline())
+                reply = json.loads(next_frame())
                 if operation == "session/request_permission":
                     assert reply["result"]["outcome"]["outcome"] == "cancelled"
                 else:
                     assert reply["error"]["code"] == -32601
-        if SCENARIO == "companion-tool":
+        if (SCENARIO == "companion-tool" or (
+                SCENARIO == "companion-tool-once" and PROMPTS_SEEN == 1)) \
+                and 'Tool choice: "none"' not in request["params"]["prompt"][0]["text"]:
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "checking"}}}})
-            output = companion_call(
-                "companion-call-1", "check_connection",
-                {"status": "ok"}, request["params"]["sessionId"])
+            if SCENARIO == "companion-tool-once":
+                try:
+                    output = companion_call(
+                        "companion-call-1", "check_connection",
+                        {"status": "ok"}, request["params"]["sessionId"])
+                except Exception:
+                    # Executor aborted (steer while parked): like
+                    # OpenCode, the prompt ends and the session
+                    # stays usable for the recovery prompt; the
+                    # fake must not crash and take it with it.
+                    output = "ABORTED"
+            else:
+                output = companion_call(
+                    "companion-call-1", "check_connection",
+                    {"status": "ok"}, request["params"]["sessionId"])
             text = "COMPANION_RESULT:" + output
         elif SCENARIO == "companion-terminal":
             output = companion_call(

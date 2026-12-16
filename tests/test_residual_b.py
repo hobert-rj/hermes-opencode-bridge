@@ -196,7 +196,10 @@ class ResidualBTests(unittest.TestCase):
         self.assertEqual(self.prompts()[0]["session"],
                          self.prompts()[1]["session"])  # delta on main
 
-    # 5. Prompt dispatched then failed: retry must not re-delta main.
+    # 5. Prompt dispatched then failed with NO observed output:
+    # admission unacked, so exact retry re-sends the full
+    # transcript on the SAME main session (visible duplication
+    # beats silently losing the turn via a Continue delta-skip).
     def test_prompt_failure_retry_no_duplicate_delta(self):
         m1 = [{"role": "user", "content": "main"}]
         r1 = self.call(m1)
@@ -218,14 +221,14 @@ class ResidualBTests(unittest.TestCase):
         state = json.loads((Path(pooled.conn.workspace)
                             / "bridge-session.json").read_text())
         self.assertTrue(state.get("uncertain"))
-        # Hermes retry, same transcript: full candidate seed, and the
-        # delta is NOT sent to main a second time.
+        self.assertFalse(state.get("inflightObserved"))
+        # Hermes retry, same transcript: full re-prompt on the
+        # SAME main session, never a candidate/new chat.
         self.call(m2)
         prompts = self.prompts()
-        self.assertEqual(len([p for p in prompts
-                              if p["session"] == main_sid]), 1)
+        self.assertEqual(prompts[-1]["session"], main_sid)
         self.assertIn("retry me", prompts[-1]["text"])
-        self.assertIn("main", prompts[-1]["text"])  # full transcript seed
+        self.assertIn("main", prompts[-1]["text"])  # full transcript
 
     # 6a. Fork carries updated tools + per-call tool_choice.
     def test_fork_gets_updated_tools_and_tool_choice(self):

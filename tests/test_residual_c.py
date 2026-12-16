@@ -45,7 +45,7 @@ class CatalogCache(unittest.TestCase):
     def test_uri_special_chars_and_malformed_entry(self):
         import base64,gzip
         with tempfile.TemporaryDirectory() as d:
-            weird=Path(d)/"a?b#c"; weird.mkdir()
+            weird=Path(d)/("a?b#c" if os.name=="posix" else "a b#c"); weird.mkdir()
             db=weird/"opencode.db"
             catalog=[{"info":"bad","models":[{"id":"x","limit":{"context":5}}]},
                      {"info":{"id":"p"},"models":[{"id":"m","limit":{"context":42}}]}]
@@ -71,7 +71,7 @@ class Launcher(unittest.TestCase):
                 exe=b/"opencode"; exe.write_text("#!/bin/sh\n"); exe.chmod(0o755)
             with mock.patch.dict(os.environ,{},clear=True), \
                  mock.patch.object(launcher.Path,"home",return_value=home), \
-                 mock.patch.object(launcher.shutil,"which",return_value=None):
+                 mock.patch.object(launcher.shutil,"which",return_value=None), mock.patch.object(launcher,"PLATFORM","linux"):
                 self.assertIn("v22.0.0", launcher.resolve_opencode())
     def test_ps1_which_skipped(self):
         with tempfile.TemporaryDirectory() as d:
@@ -79,7 +79,20 @@ class Launcher(unittest.TestCase):
             exe=b/"opencode"; exe.write_text("#!/bin/sh\n"); exe.chmod(0o755)
             with mock.patch.dict(os.environ,{},clear=True), \
                  mock.patch.object(launcher.Path,"home",return_value=home), \
-                 mock.patch.object(launcher.shutil,"which",return_value="/x/opencode.ps1"):
+                 mock.patch.object(launcher.shutil,"which",return_value="/x/opencode.ps1"), mock.patch.object(launcher,"PLATFORM","linux"):
+                self.assertEqual(launcher.resolve_opencode(), str(exe))
+
+    def test_windows_host_x_ok_guard(self):
+        # X_OK is meaningless on a Windows host: an existing
+        # extensionless candidate must still resolve there.
+        with tempfile.TemporaryDirectory() as d:
+            home=Path(d); b=home/".opencode/bin"; b.mkdir(parents=True)
+            exe=b/"opencode"; exe.write_text("#!/bin/sh\n"); exe.chmod(0o644)
+            with mock.patch.dict(os.environ,{},clear=True), \
+                 mock.patch.object(launcher.Path,"home",return_value=home), \
+                 mock.patch.object(launcher.shutil,"which",return_value=None), \
+                 mock.patch.object(launcher,"PLATFORM","linux"), \
+                 mock.patch.object(launcher.sys,"platform","win32"):
                 self.assertEqual(launcher.resolve_opencode(), str(exe))
 
 if __name__=="__main__":

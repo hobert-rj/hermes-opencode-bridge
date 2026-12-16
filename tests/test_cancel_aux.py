@@ -16,7 +16,9 @@ TOOLS = [{"type": "function", "function": {
                    "properties": {"status": {"type": "string"}}}}}]
 
 
-class CancelAuxTests(unittest.TestCase):
+class CancelAuxBase:
+    """Shared fixture (not a TestCase: subclasses must not
+    re-run the base tests -- inheritance triple-ran them)."""
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.log = str(Path(self.tmp.name) / "fake.log")
@@ -66,6 +68,7 @@ class CancelAuxTests(unittest.TestCase):
             return []
         return [json.loads(x) for x in Path(self.log).read_text().splitlines()]
 
+class CancelAuxTests(CancelAuxBase, unittest.TestCase):
     def test_envelope_cancel_sends_session_cancel_frame(self):
         item = self.client("slow", mode="acp")
         errors = []
@@ -169,6 +172,216 @@ class CancelAuxTests(unittest.TestCase):
                 model="opencode__deepseek-v4.1-flash-free",
                 messages=[{"role": "user", "content": "hi"}], timeout=1)
         self.assertLess(time.monotonic() - started, 5)
+
+
+def redirect_retry(original, steer="c"):
+    """Real Hermes redirect shape: hidden placeholder assistant
+    row + correction user row whose scaffold rides api_content
+    (display content is just the steer text)."""
+    return [original,
+            {"role": "assistant", "content": "", "hidden": True},
+            {"role": "user", "content": steer,
+             "api_content": ("[System note: the user interrupted "
+                             "and redirected the previous response. "
+                             "Follow this correction instead: "
+                             + steer)}]
+
+
+class SteeringRecoveryTests(CancelAuxBase, unittest.TestCase):
+    def _interrupt(self, scenario, scope, text="long task"):
+        slow = self.client(scenario)
+        errors = []
+        def run():
+            try:
+                slow.chat.completions.create(
+                    model="opencode__deepseek-v4.1-flash-free",
+                    messages=[{"role": "user", "content": text}],
+                    timeout=10, hermes_cache_scope_id=scope)
+            except Exception as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=run); thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and len(
+                [r for r in self.records() if r["event"] == "prompt"]) < 1:
+            time.sleep(0.01)
+        # Let any slow-output chunks land before cancelling.
+        time.sleep(0.3)
+        slow.cancel(); thread.join(timeout=5)
+        self.assertFalse(thread.is_alive()); self.assertTrue(errors)
+
+    def test_steer_no_output_full_reprompt_same_session(self):
+        # Cancelled before any output/tool/parked event: admission
+        # unacked, so recovery re-sends the FULL transcript as a
+        # seed prompt on the SAME session (not delta-only, which
+        # could silently lose "long task", and not a candidate).
+        self._interrupt("slow", "scope-steer")
+        retry = self.client()
+        result = retry.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=redirect_retry(
+                {"role": "user", "content": "long task"}),
+            timeout=10, hermes_cache_scope_id="scope-steer")
+        self.assertIn("FAKE_ACP_OK", result.choices[0].message.content)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len({r["session"] for r in prompts}), 1)
+        self.assertIn("long task", prompts[-1]["text"])
+        self.assertIn("redirected", prompts[-1]["text"])  # scaffold
+        pooled = next(iter(acp._POOL.values()))
+        self.assertIsNone(pooled.candidate_conn)
+        self.assertEqual(pooled.inflight_hashes, [])
+
+    def test_steer_observed_output_deltas_correction_only(self):
+        # Output was observed before cancel: admission acked, so
+        # recovery deltas only the scaffolded correction on the
+        # same session; hidden placeholder is dropped.
+        self._interrupt("slow-output", "scope-steer-observed")
+        states = [json.loads(path.read_text()) for path in
+                  Path(self.tmp.name).rglob("bridge-session.json")]
+        self.assertTrue(any(state.get("inflightObserved")
+                            for state in states))
+        retry = self.client()
+        result = retry.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=redirect_retry(
+                {"role": "user", "content": "long task"}),
+            timeout=10, hermes_cache_scope_id="scope-steer-observed")
+        self.assertIn("FAKE_ACP_OK", result.choices[0].message.content)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len({r["session"] for r in prompts}), 1)
+        self.assertIn("redirected", prompts[-1]["text"])
+        self.assertNotIn("long task", prompts[-1]["text"])
+
+
+class ClosePreservesParkedTests(CancelAuxBase, unittest.TestCase):
+    def test_request_client_close_keeps_parked_prompt(self):
+        item = self.client("companion-tool")
+        result = item.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=[{"role": "user", "content": "check"}],
+            tools=TOOLS, timeout=10, hermes_cache_scope_id="scope-y")
+        call = result.choices[0].message.tool_calls[0]
+        pooled = next(iter(acp._POOL.values()))
+        item.close()  # Hermes request_complete, not interrupt
+        self.assertTrue(item.is_closed)
+        self.assertIsNotNone(pooled.parked)
+        self.assertFalse(pooled.conn.dead)
+        nxt = self.client("companion-tool")
+        result2 = nxt.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=[{"role": "user", "content": "check"},
+                      {"role": "assistant", "content": "",
+                       "tool_calls": [{"id": call.id, "type": "function",
+                                       "function": {
+                                           "name": "check_connection",
+                                           "arguments": '{"status": "ok"}'}}]},
+                      {"role": "tool", "tool_call_id": call.id,
+                       "content": "connected"}],
+            tools=TOOLS, timeout=10, hermes_cache_scope_id="scope-y")
+        self.assertIn("connected", result2.choices[0].message.content)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len(prompts), 1)  # same parked prompt
+
+    def test_close_cancels_busy_nonparked_pooled(self):
+        item = self.client("slow")
+        errors = []
+        def run():
+            try:
+                item.chat.completions.create(
+                    model="opencode__deepseek-v4.1-flash-free",
+                    messages=[{"role": "user", "content": "long task"}],
+                    timeout=10, hermes_cache_scope_id="scope-close-busy")
+            except Exception as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=run); thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any(
+                r["event"] == "prompt" for r in self.records()):
+            time.sleep(0.01)
+        item.close()  # busy, not parked: must cancel, not preserve
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive()); self.assertTrue(errors)
+        self.assertTrue(any(r["event"] == "session/cancel"
+                            for r in self.records()))
+        # Seed pooled entry is not inserted on interrupt; the
+        # durable binding carries the in-flight fingerprint.
+        states = [json.loads(path.read_text()) for path in
+                  Path(self.tmp.name).rglob("bridge-session.json")]
+        self.assertTrue(any(state.get("inflightHashes")
+                            for state in states))
+
+    def test_close_idle_pooled_then_reuse_same_client(self):
+        item = self.client()
+        messages = [{"role": "user", "content": "first"}]
+        result = item.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=messages, timeout=10,
+            hermes_cache_scope_id="scope-close-idle")
+        item.close()
+        self.assertTrue(item.is_closed)
+        pooled = next(iter(acp._POOL.values()))
+        self.assertFalse(pooled.conn.dead)  # idle pooled preserved
+        result2 = item.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=messages + [
+                {"role": "assistant",
+                 "content": result.choices[0].message.content},
+                {"role": "user", "content": "second"}],
+            timeout=10, hermes_cache_scope_id="scope-close-idle")
+        self.assertFalse(item.is_closed)  # reuse reopens
+        self.assertIn("FAKE_ACP_OK", result2.choices[0].message.content)
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len({r["session"] for r in prompts}), 1)
+
+
+
+class FakeAcpReaderTests(unittest.TestCase):
+    def test_slow_reader_does_not_steal_later_frames(self):
+        # After a slow prompt is cancelled, the next frame on the
+        # same fake subprocess must reach the main loop (the old
+        # per-prompt reader thread stole it from sys.stdin).
+        import queue as queue_module
+        import subprocess
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "tests/fake_acp.py"), "slow"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+        lines = queue_module.Queue()
+        def reader():
+            for line in proc.stdout:
+                lines.put(line)
+            lines.put(None)
+        threading.Thread(target=reader, daemon=True).start()
+        def send(frame):
+            proc.stdin.write(json.dumps(frame) + "\n")
+            proc.stdin.flush()
+        def reply(rid, timeout=5):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                line = lines.get(timeout=max(0.01, deadline - time.monotonic()))
+                self.assertIsNotNone(line)
+                frame = json.loads(line)
+                if frame.get("id") == rid:
+                    return frame
+            self.fail(f"no reply for id={rid}")
+        try:
+            send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {}})
+            reply(1)
+            send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                  "params": {"cwd": ".", "mcpServers": []}})
+            sid = reply(2)["result"]["sessionId"]
+            send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                  "params": {"sessionId": sid, "prompt": [
+                      {"type": "text", "text": "long"}]}})
+            time.sleep(0.3)
+            send({"jsonrpc": "2.0", "method": "session/cancel",
+                  "params": {"sessionId": sid}})
+            send({"jsonrpc": "2.0", "id": 4, "method": "session/new",
+                  "params": {"cwd": ".", "mcpServers": []}})
+            self.assertIn("sessionId", reply(4)["result"])
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

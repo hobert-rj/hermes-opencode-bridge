@@ -36,13 +36,13 @@ class DiscoveryTests(unittest.TestCase):
     def test_explicit_path_with_spaces_is_one_executable(self):
         path = str(self.home / "Tools with spaces/opencode.exe")
         os.environ["HERMES_OPENCODE_ACP_COMMAND"] = path
-        self.assertEqual(constants.opencode_command(), path)
+        self.assertEqual(constants.opencode_command(), str(Path(path).resolve()))
         self.which.assert_not_called()
 
     def test_tilde_override_expands_home(self):
         with patch.object(launcher.Path, "expanduser", return_value=self.home / "opencode"):
             os.environ["HERMES_OPENCODE_ACP_COMMAND"] = "~/opencode"
-            self.assertEqual(constants.opencode_command(), str(self.home / "opencode"))
+            self.assertEqual(constants.opencode_command(), str((self.home / "opencode").resolve()))
 
     def test_path_selection_precedes_fallback_directories(self):
         self.which.return_value = str(self.home / "selected/opencode")
@@ -222,6 +222,7 @@ class PortableStdioTests(unittest.TestCase):
             item = acp.OpenCodeBridgeClient(command=sys.executable, args=[str(server)])
             item.workspace = directory
             self.assertEqual(self.complete(item).choices[0].message.content, "FAKE_ACP_OK")
+            acp.drain_aux_pool()
 
     @unittest.skipUnless(sys.platform == "win32", "requires a real Windows cmd.exe and process API")
     def test_real_windows_batch_wrappers_with_spaces_unicode_and_metacharacters(self):
@@ -235,6 +236,7 @@ class PortableStdioTests(unittest.TestCase):
                                        '" "%~dp0fake_acp.py" normal\n', encoding="utf-8")
                     item = acp.OpenCodeBridgeClient(command=str(wrapper))
                     self.assertEqual(self.complete(item).choices[0].message.content, "FAKE_ACP_OK")
+            acp.drain_aux_pool()
 
     @unittest.skipUnless(sys.platform == "win32", "requires real Windows Job Objects")
     def test_windows_job_stops_descendants_without_killing_unrelated_process(self):
@@ -252,6 +254,7 @@ class PortableStdioTests(unittest.TestCase):
         self.addCleanup(reap_unrelated)
         item = acp.OpenCodeBridgeClient(command=sys.executable, args=[str(ROOT / "tests/fake_acp.py"), "descendant"])
         reply = self.complete(item).choices[0].message.content
+        acp.drain_aux_pool()
         pid = int(reply.removeprefix("FAKE_CHILD_PID:"))
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]

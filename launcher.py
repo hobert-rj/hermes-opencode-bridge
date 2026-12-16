@@ -64,7 +64,13 @@ def resolve_opencode():
     for directory in directories:
         for name in names:
             candidate = directory / name
-            if candidate.is_file() and os.access(candidate, os.X_OK):
+            # os.X_OK is meaningless on a Windows host (chmod is a
+            # no-op there and extensionless candidates report
+            # non-executable); existence of the named launcher
+            # (.exe/.cmd/.bat) is the proof there.
+            if candidate.is_file() and (
+                    sys.platform == "win32" or PLATFORM == "win32"
+                    or os.access(candidate, os.X_OK)):
                 return str(candidate)
     return "opencode"
 

@@ -94,6 +94,23 @@ _AUX_POOL_LOCK = threading.Lock()
 _AUX_POOL = []
 _AUX_SEMAPHORE = threading.BoundedSemaphore(2)
 _AUX_POOL_MAX = 2
+
+
+def drain_aux_pool():
+    """Stop warm aux subprocesses (atexit + tests): a warm conn
+    left running keeps its workspace cwd busy, which Windows
+    cannot delete, and leaks past gateway shutdown."""
+    with _AUX_POOL_LOCK:
+        conns, _AUX_POOL[:] = list(_AUX_POOL), []
+    for conn in conns:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+import atexit as _atexit
+_atexit.register(drain_aux_pool)
 OPEN_TAG, CLOSE_TAG = "<hermes_tool_call>", "</hermes_tool_call>"
 CONTRACT = (
     "REMOTE TOOL PROTOCOL: This conversation belongs to Hermes, not OpenCode. "
@@ -641,12 +658,26 @@ def render_content(content):
     return _content_parts(content)[0]
 
 
+def _effective_content(message):
+    """Content the API/model is meant to see.  Hermes steering
+    redirects store the display text in ``content`` and the
+    scaffolded correction (interrupt note + steer) in
+    ``api_content``; rendering ``content`` alone would drop the
+    scaffold the model needs to understand the redirect."""
+    if isinstance(message, dict):
+        api_content = message.get("api_content")
+        if api_content not in (None, ""):
+            return api_content
+        return message.get("content")
+    return None
+
+
 def media_items(messages):
     """All media attachments in a message segment, in order."""
     items = []
     for message in messages or []:
         if isinstance(message, dict):
-            items.extend(_content_parts(message.get("content"))[1])
+            items.extend(_content_parts(_effective_content(message))[1])
     return items
 
 
@@ -688,7 +719,7 @@ def _render_message(message):
     # (a raw "Assistant:\n..." line inside user text was previously
     # indistinguishable from a real transcript row).
     row = {"role": str(message.get("role", "context")),
-           "content": render_content(message.get("content"))}
+           "content": render_content(_effective_content(message))}
     if message.get("tool_call_id"):
         row["tool_call_id"] = str(message["tool_call_id"])
     if message.get("name"):
@@ -1946,6 +1977,26 @@ class _Pooled:
         # targets again; recovery is a full candidate seed.
         self.uncertain = False
         self.candidate_uncertain = False
+        # Fingerprint of the transcript whose prompt was dispatched
+        # but interrupted/failed (steering redirect, stop, timeout):
+        # that turn is already recorded in the OpenCode session, so
+        # the Hermes retry (partial assistant + correction/steer
+        # appended) must delta only the new rows on the SAME session
+        # instead of seeding a new candidate conversation and losing
+        # the steering row from both chats.
+        self.inflight_hashes = []
+        self.inflight_roles = []
+        self.candidate_inflight_hashes = []
+        self.candidate_inflight_roles = []
+        # Whether any output/tool/parked event was observed for the
+        # in-flight prompt.  Admission/promotion in OpenCode is only
+        # acked once output is seen: with no observed output the
+        # prompt may never have landed (cancel raced dispatch), so
+        # recovery must re-send the full transcript on the SAME
+        # session (visible duplication) instead of delta-ing only
+        # the correction and silently losing the original turn.
+        self.inflight_observed = False
+        self.candidate_inflight_observed = False
         # Live companion prompt blocked in executor awaiting Hermes
         # tool results (main / candidate / fork).  In-memory only:
         # a restart cannot resume a blocked fiber, so state marks
@@ -1959,6 +2010,15 @@ class _Pooled:
         self.sent_hashes = _message_hashes(incoming)
         self.sent_roles = _message_roles(incoming)
         self.last_answer = answer
+        # Every success path that records a new sent fingerprint
+        # must clear the stale in-flight fingerprint: leaving it
+        # would let a later uncertain turn "recover" against a
+        # transcript the session has already moved past.
+        # ``uncertain`` is NOT cleared here: a parked segment sets
+        # it after set_sent, and restart recovery needs it.
+        self.inflight_hashes = []
+        self.inflight_roles = []
+        self.inflight_observed = False
 
     def set_candidate(self, conn, incoming, answer, model, effort, tools_hash,
                       mode=None):
@@ -1974,6 +2034,9 @@ class _Pooled:
         self.candidate_state = None
         self.candidate_needs_configure = False
         self.candidate_uncertain = False
+        self.candidate_inflight_hashes = []
+        self.candidate_inflight_roles = []
+        self.candidate_inflight_observed = False
 
     def clear_candidate(self):
         self.candidate_conn = None
@@ -1985,6 +2048,9 @@ class _Pooled:
         self.candidate_state = None
         self.candidate_needs_configure = False
         self.candidate_uncertain = False
+        self.candidate_inflight_hashes = []
+        self.candidate_inflight_roles = []
+        self.candidate_inflight_observed = False
         self.candidate_parked = None
 
 
@@ -2018,6 +2084,12 @@ def _valid_candidate(candidate, main_sid):
         return False
     sid = candidate.get("sessionId")
     if "uncertain" in candidate and not isinstance(candidate["uncertain"], bool):
+        return False
+    if "inflightHashes" in candidate and not _valid_hashes_roles(
+            candidate.get("inflightHashes"), candidate.get("inflightRoles")):
+        return False
+    if ("inflightObserved" in candidate
+            and not isinstance(candidate["inflightObserved"], bool)):
         return False
     return (isinstance(sid, str) and bool(sid) and sid != main_sid
             and _valid_hashes_roles(candidate.get("sentHashes"),
@@ -2062,6 +2134,12 @@ def _read_state(workspace):
         return None
     if "uncertain" in state and not isinstance(state["uncertain"], bool):
         return None
+    if "inflightHashes" in state and not _valid_hashes_roles(
+            state.get("inflightHashes"), state.get("inflightRoles")):
+        return None
+    if ("inflightObserved" in state
+            and not isinstance(state["inflightObserved"], bool)):
+        return None
     pending = state.get("pendingDeleteSids", [])
     if (not isinstance(pending, list)
             or not all(isinstance(item, str) and item for item in pending)):
@@ -2105,6 +2183,11 @@ def _write_state(pooled):
         "uncertain": bool(getattr(pooled, "uncertain", False)),
         "candidate": None,
     }
+    if getattr(pooled, "inflight_hashes", None):
+        state["inflightHashes"] = list(pooled.inflight_hashes)
+        state["inflightRoles"] = list(pooled.inflight_roles)
+        state["inflightObserved"] = bool(
+            getattr(pooled, "inflight_observed", False))
     candidate_sid = (pooled.candidate_conn.sid if pooled.candidate_conn
                      else (pooled.candidate_state or {}).get("sessionId"))
     if candidate_sid:
@@ -2119,6 +2202,13 @@ def _write_state(pooled):
             "mode": getattr(pooled, "candidate_mode", None),
             "uncertain": bool(getattr(pooled, "candidate_uncertain", False)),
         }
+        if getattr(pooled, "candidate_inflight_hashes", None):
+            state["candidate"]["inflightHashes"] = list(
+                pooled.candidate_inflight_hashes)
+            state["candidate"]["inflightRoles"] = list(
+                pooled.candidate_inflight_roles)
+            state["candidate"]["inflightObserved"] = bool(
+                getattr(pooled, "candidate_inflight_observed", False))
     path = os.path.join(pooled.conn.workspace, _STATE_FILE)
     # Unique tmp: a gateway and a CLI worker for the same scope must
     # not interleave writes into one shared tmp file.
@@ -2469,6 +2559,9 @@ class _ParkedPrompt:
     def wait_segment(self, timeout_seconds):
         deadline = time.monotonic() + effective_timeout(timeout_seconds)
         while True:
+            if self.text_parts or self.reasoning_parts \
+                    or self.returned_batches:
+                self.conn._prompt_observed = True
             if self.client._is_cancelled(getattr(self, "cancel_token", None)):
                 self.abort("cancelled")
                 raise RuntimeError("OpenCode ACP request was cancelled")
@@ -2493,6 +2586,7 @@ class _ParkedPrompt:
                 batch = []
             if batch:
                 self.returned_batches.append(batch)
+                self.conn._prompt_observed = True  # parked event
                 text, reasoning = self._segment_text()
                 _diag("companion-parked", None, None, None, self.sid,
                       calls=len(batch))
@@ -2624,6 +2718,10 @@ class OpenCodeBridgeClient:
     # stops only that request (streaming generator close).
     def _begin_request(self, token=None):
         token = token or threading.Event()
+        # Reuse after close(): a new request reopens the client.
+        # (Reuse after cancel() still fails on _cancelled, which
+        # close() does not set.)
+        self.is_closed = False
         with self._lock:
             self._active_tokens.add(token)
         self._token_local.token = token
@@ -2733,7 +2831,71 @@ class OpenCodeBridgeClient:
                     pass
 
     def close(self):
-        self.cancel()
+        """Normal Hermes request-client close (request_complete /
+        error cleanup), NOT an interrupt: Hermes abort/stop/redirect
+        calls cancel() directly (client_lifecycle abort path), while
+        close() runs after every API call including a parked
+        tool-call segment.  Aborting the parked prompt here killed
+        the OpenCode session mid-tool-execution on every tool batch
+        (log 2026-12-16 06:27: parked -> client closed
+        request_complete -> pool-miss/resume/divergence/candidate
+        seed, steering row lost).  Preserve ONLY pooled idle/parked
+        connections for adoption by the next request client.  A
+        pooled connection that is busy with a non-parked prompt is
+        cancelled (session/cancel + stop), exactly like cancel():
+        preserving it would leave a prompt running under a closed
+        client with nobody able to steer or reap it.  Non-pooled
+        (aux/discovery) processes stop as before."""
+        self.is_closed = True
+        with self._lock:
+            connections = tuple(self._connections)
+            processes = tuple(self._processes)
+        preserve_owners = set()
+        cancel_conns = []
+        for conn in connections:
+            parked = getattr(conn, "_parked_prompt", None)
+            parked_live = parked is not None and not parked.done.is_set()
+            # Pooled busy is conn.busy (set for the whole turn):
+            # a parked prompt blocked in Hermes tool execution
+            # still has an active request generation, but conn.busy
+            # is False and it must be preserved.  A live
+            # _parked_prompt on a busy conn is an active segment
+            # still generating: busy non-parked, must cancel.
+            # Non-pooled (aux) conns never set busy; there an
+            # active generation is the busy signal.
+            busy = bool(getattr(conn, "busy", False)
+                        or (not conn.pooled
+                            and getattr(conn, "_active_gen", None)
+                            is not None))
+            if conn.pooled and not busy:
+                preserve_owners.add(conn.owner)
+            elif busy:
+                cancel_conns.append(conn)
+        sent_cancel = False
+        for conn in cancel_conns:
+            parked = getattr(conn, "_parked_prompt", None)
+            if parked is not None and not parked.done.is_set():
+                parked.abort("cancelled")
+                conn.dead = True
+                sent_cancel = True
+                continue
+            if getattr(conn, "companion", None) is not None:
+                try:
+                    conn.companion.abort("cancelled",
+                                         session_id=conn.sid)
+                except Exception:
+                    pass
+            if conn.sid and not conn.dead:
+                conn._send_cancel({"sessionId": conn.sid}, timeout=0.5)
+                sent_cancel = True
+        if sent_cancel:
+            time.sleep(0.2)
+        for owner in processes:
+            if owner not in preserve_owners:
+                try:
+                    owner.stop()
+                except Exception:
+                    pass
 
     @staticmethod
     def _workspace_path(identity):
@@ -2995,6 +3157,13 @@ class OpenCodeBridgeClient:
                 return
             update = params.get("update") if isinstance(params.get("update"), dict) else {}
             kind = update.get("sessionUpdate")
+            if conn is not None and kind in (
+                    "agent_message_chunk", "agent_thought_chunk",
+                    "tool_call", "tool_call_update", "usage_update"):
+                # Output/tool event observed: OpenCode admission of
+                # the in-flight prompt is acked, so steering
+                # recovery may delta only the appended rows.
+                conn._prompt_observed = True
             if kind in ("tool_call", "tool_call_update"):
                 if companion is not None:
                     companion.note_tool_update(
@@ -3101,6 +3270,17 @@ class OpenCodeBridgeClient:
             return models, efforts, labels
 
     def _configure(self, conn, model, effort, timeout_seconds, sid=None):
+        # Configure is always pre-prompt: a failure here sent no
+        # prompt, so callers must not record an in-flight turn.
+        try:
+            return self._configure_inner(
+                conn, model, effort, timeout_seconds, sid=sid)
+        except BaseException as error:
+            error._bridge_pre_prompt = True
+            raise
+
+    def _configure_inner(self, conn, model, effort, timeout_seconds,
+                         sid=None):
         """Confirm mode+exact model+effort on a session before any prompt.
         Works on the pooled session itself (model/effort switch in place
         via set_config_option) or on a fork sid."""
@@ -3193,6 +3373,10 @@ class OpenCodeBridgeClient:
             "toolsHash": pooled.candidate_tools_hash,
             "mode": pooled.candidate_mode,
             "uncertain": bool(pooled.candidate_uncertain),
+            "inflightHashes": list(pooled.candidate_inflight_hashes),
+            "inflightRoles": list(pooled.candidate_inflight_roles),
+            "inflightObserved": bool(
+                pooled.candidate_inflight_observed),
         }
         conn.close(delete_session=False, remove_workspace=False)
         pooled.candidate_conn = None
@@ -3246,7 +3430,11 @@ class OpenCodeBridgeClient:
         already pending-delete.  Transient resume failure raises
         with the binding preserved."""
         conn = pooled.conn
-        resumable = getattr(conn, "_resumable", False) or conn.dead
+        # A subprocess that died without conn.dead being set yet
+        # (parked executor abort crashed it) is resumable by sid,
+        # exactly like a marked-dead connection.
+        resumable = (getattr(conn, "_resumable", False) or conn.dead
+                     or conn.proc.poll() is not None)
         catalog_changed = bool(
             self.companion_mode and getattr(conn, "companion", None) is not None
             and conn.companion.catalog_changed(tools, tool_choice, self.catalog))
@@ -3391,7 +3579,35 @@ class OpenCodeBridgeClient:
 
     def _prompt_on(self, conn, prompt, timeout_seconds, sid=None,
                    tools=None, tool_choice=None, model=None,
-                   effort=None, media_messages=None):
+                   effort=None, media_messages=None, on_dispatch=None):
+        # on_dispatch runs exactly once, after the media gate and
+        # immediately before the prompt frame is dispatched.
+        # Callers persist the in-flight fingerprint there, never
+        # before configure/gate: a pre-prompt failure sent nothing,
+        # so it must leave the prior binding/fingerprint untouched
+        # instead of recording a turn the session never received.
+        conn._prompt_observed = False
+        dispatched = False
+        def _mark_dispatched():
+            nonlocal dispatched
+            dispatched = True
+            if on_dispatch is not None:
+                on_dispatch()
+        try:
+            return self._prompt_on_inner(
+                conn, prompt, timeout_seconds, sid=sid, tools=tools,
+                tool_choice=tool_choice, model=model, effort=effort,
+                media_messages=media_messages,
+                on_dispatch=_mark_dispatched)
+        except BaseException as error:
+            if not dispatched:
+                error._bridge_pre_prompt = True
+            raise
+
+    def _prompt_on_inner(self, conn, prompt, timeout_seconds, sid=None,
+                         tools=None, tool_choice=None, model=None,
+                         effort=None, media_messages=None,
+                         on_dispatch=None):
         # ACP session/prompt has no maxTokens parameter (verified in
         # OpenCode ACP source); the only honest lever is an explicit
         # output-limit instruction plus surfacing vendor stopReason.
@@ -3462,6 +3678,8 @@ class OpenCodeBridgeClient:
             companion.catalog = self.catalog
             companion.set_tools(tools, tool_choice, active_sid=sid)
             companion.begin_prompt(sid)
+            if on_dispatch is not None:
+                on_dispatch()
             parked = _ParkedPrompt(self, conn, prompt, sid,
                                    tools, tool_choice,
                                    model=model, effort=effort,
@@ -3476,8 +3694,15 @@ class OpenCodeBridgeClient:
         sink = getattr(self, "_stream_sink", None)
         text = _StreamParts("content", None)
         reasoning = _StreamParts("reasoning", sink)
-        result = conn.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}, *blocks]},
-                     prompt_remaining(), text_parts=text, reasoning_parts=reasoning)
+        if on_dispatch is not None:
+            on_dispatch()
+        try:
+            result = conn.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}, *blocks]},
+                         prompt_remaining(), text_parts=text, reasoning_parts=reasoning)
+        except BaseException:
+            if text or reasoning:
+                conn._prompt_observed = True
+            raise
         stop_reason = result.get("stopReason") if isinstance(result, dict) else None
         answer = "".join(text)
         if stop_reason == "cancelled":
@@ -3716,7 +3941,7 @@ class OpenCodeBridgeClient:
         rest_start, system_changed = extension
         rest = list(messages[rest_start:])
         if rest and rest[0].get("role") == "assistant":
-            said = render_content(rest[0].get("content")).strip()
+            said = render_content(_effective_content(rest[0])).strip()
             if not _answer_matches(said, last_answer, rest[0]):
                 return None, []
             rest = rest[1:]
@@ -3726,10 +3951,122 @@ class OpenCodeBridgeClient:
             _canonical_messages(messages))]) if system_changed else [])
         return rest, system_update
 
+    @staticmethod
+    def _droppable_partial_assistant(row, next_row=None,
+                                     parked_fallback=False):
+        """True only for a placeholder/partial assistant row that
+        the interrupted OpenCode prompt already holds, never for a
+        real assistant row whose content the session still needs.
+
+        Real Hermes redirect shape: a hidden placeholder assistant
+        row (or a visible partial with no tool calls) followed by
+        the correction user row carrying the scaffold in
+        ``api_content``.  An assistant row with tool calls is real
+        (keep it, with its tool results) except on the parked
+        fallback, where the parked prompt itself generated that
+        tool batch and only the results/steer are new."""
+        if not isinstance(row, dict) or row.get("role") != "assistant":
+            return False
+        if row.get("hidden") or row.get("_hidden") \
+                or row.get("is_hidden"):
+            return True
+        texts = [render_content(row.get("content")),
+                 render_content(row.get("api_content"))]
+        joined = "\n".join(texts).lower()
+        if any(marker in joined for marker in (
+                "[interrupted", "interrupted by user",
+                "interrupt placeholder", "[redirect",
+                "generation interrupted", "response interrupted")):
+            return True
+        if parked_fallback and row.get("tool_calls"):
+            return True
+        if row.get("tool_calls"):
+            return False
+        if not any(text.strip() for text in texts):
+            return True  # empty placeholder, no tool calls
+        # Visible partial: only when the following row is the
+        # scaffolded Hermes correction (api_content present), which
+        # proves this row is the interrupted generation's partial
+        # output rather than a completed answer from elsewhere.
+        # Without that proof the row rides the delta: visible
+        # duplication beats silently losing it from the session.
+        if isinstance(next_row, dict) \
+                and next_row.get("role") == "user" \
+                and next_row.get("api_content") not in (None, ""):
+            return True
+        return False
+
+    @staticmethod
+    def _inflight_delta(messages, incoming, hashes, roles, *,
+                        observed=True, parked_fallback=False):
+        """Recovery rows for a steering/interrupt retry, or None.
+
+        Returns (delta, system_update, exact_continue, full_reseed).
+
+        Observed output: the interrupted prompt's transcript is
+        already recorded in the OpenCode session.  Hermes'
+        redirect retry appends the placeholder/partial assistant
+        row plus the scaffolded correction (or tool results plus
+        the steer) to that exact transcript: extension proof
+        against the in-flight fingerprint, drop only a
+        placeholder/partial leading assistant row, delta the rest
+        on the same session.
+
+        No observed output: admission/promotion was never acked,
+        so delta-ing only the correction could silently lose the
+        original turn.  full_reseed=True and delta is the FULL
+        incoming transcript, re-sent as a seed prompt on the SAME
+        session (not a candidate/new chat): if the original was
+        admitted this duplicates visibly, which beats silent loss.
+
+        exact_continue: nothing new beyond the interrupted
+        transcript (exact retry, or placeholder only).  A
+        candidate must not be promoted / main deleted on this
+        alone; it continues without promotion until a real
+        extension proves it."""
+        if not hashes:
+            return None
+        extension = _prefix_extension_hashes(hashes, roles, incoming)
+        if extension is None:
+            # Exact retry of the interrupted transcript itself
+            # (leading system may still differ; that alone is not
+            # an extension proof either).
+            incoming_hashes = _message_hashes(incoming)
+            sent_system = 0
+            while sent_system < len(roles) \
+                    and roles[sent_system] == "system":
+                sent_system += 1
+            incoming_system = _leading_system_count(incoming)
+            if incoming_hashes[incoming_system:] == list(
+                    hashes[sent_system:]) and hashes[sent_system:]:
+                if not observed:
+                    return list(messages), [], True, True
+                return ([{"role": "user", "content": "Continue."}],
+                        [], True, False)
+            return None
+        rest_start, system_changed = extension
+        rest = list(messages[rest_start:])
+        if rest and OpenCodeBridgeClient._droppable_partial_assistant(
+                rest[0], rest[1] if len(rest) > 1 else None,
+                parked_fallback=parked_fallback):
+            rest = rest[1:]
+        exact_continue = not rest
+        if not observed:
+            return list(messages), [], exact_continue, True
+        if not rest:
+            rest = [{"role": "user", "content": "Continue."}]
+        system_update = (list(messages[:_leading_system_count(
+            _canonical_messages(messages))]) if system_changed else [])
+        return rest, system_update, exact_continue, False
+
     def _adopt_conn(self, conn):
         token = self._current_token()
         if token is not None:
             conn.cancel_token = token
+        # Adoption is reuse: even when this same client already
+        # owned the conn (close() preserved it idle/parked), the
+        # client is open again.
+        self.is_closed = False
         previous = conn.client
         if previous is not self:
             with previous._lock:
@@ -3775,6 +4112,50 @@ class OpenCodeBridgeClient:
     def _pending_delete(pooled, sid):
         if sid and sid not in pooled.pending_delete_sids:
             pooled.pending_delete_sids.append(sid)
+
+    @staticmethod
+    def _mark_inflight(pooled, incoming, candidate=False):
+        """Record the dispatched transcript as in-flight.  Called
+        only from on_dispatch (after configure + media gate), so a
+        pre-prompt failure never records a turn that was not sent
+        and never clobbers the prior recovery fingerprint."""
+        if candidate:
+            pooled.candidate_uncertain = True
+            pooled.candidate_inflight_hashes = _message_hashes(incoming)
+            pooled.candidate_inflight_roles = _message_roles(incoming)
+            pooled.candidate_inflight_observed = False
+        else:
+            pooled.uncertain = True
+            pooled.inflight_hashes = _message_hashes(incoming)
+            pooled.inflight_roles = _message_roles(incoming)
+            pooled.inflight_observed = False
+
+    @staticmethod
+    def _note_prompt_failure(pooled, conn, candidate=False):
+        """Persist observed-output for a dispatched prompt that
+        failed/was interrupted, so the retry knows whether delta
+        recovery is safe or a full same-session re-prompt is
+        required.  Never downgrades an already-observed flag."""
+        if getattr(conn, "_prompt_observed", False):
+            if candidate:
+                pooled.candidate_inflight_observed = True
+            else:
+                pooled.inflight_observed = True
+        _write_state(pooled)
+
+    def _close_unretained(self, pooled, conn):
+        """Pre-prompt failure on a freshly created seed/replacement
+        session: nothing was sent and the session is not retained,
+        so close/delete the empty session instead of orphaning it.
+        An unconfirmed delete is pending-delete persisted against
+        the (untouched) pooled binding."""
+        self._adopt_conn(conn)
+        if not conn.close(delete_session=True, remove_workspace=False):
+            if pooled is not None and conn.sid != pooled.conn.sid:
+                self._pending_delete(pooled, conn.sid)
+                _write_state(pooled)
+            return False
+        return True
 
     def _drop_candidate(self, pooled, timeout_seconds):
         """Retire candidate into pending-delete and stop its subprocess.
@@ -3844,7 +4225,8 @@ class OpenCodeBridgeClient:
                          current_tools_hash, *, canonical_model, effort,
                          delta, system_update, tools, tool_choice,
                          timeout_seconds, force_configure=False,
-                         reteach=False):
+                         reteach=False, on_dispatch=None,
+                         full_transcript=False):
         tools_hash = _hash_json(tools)
         if (force_configure or getattr(conn, "_config_unknown", False)
                 or canonical_model != current_model
@@ -3853,18 +4235,27 @@ class OpenCodeBridgeClient:
                 self._configure(conn, canonical_model, effort, timeout_seconds)
             except BaseException:
                 conn._config_unknown = True
+                conn._prompt_failed = False  # configure: pre-prompt
                 raise
             conn._config_unknown = False
         conn._prompt_failed = False
         try:
+            # full_transcript: no-output recovery re-sends the
+            # whole incoming transcript as a seed prompt on the
+            # SAME session (delta holds the full messages then).
+            prompt = (self._seed_prompt(conn, delta, tools, tool_choice)
+                      if full_transcript else
+                      self._delta_prompt(
+                          conn, system_update + delta, tools, tool_choice,
+                          tools_changed=tools_hash != current_tools_hash,
+                          reteach=reteach))
             outcome = self._prompt_on(
-                conn, self._delta_prompt(
-                    conn, system_update + delta, tools, tool_choice,
-                    tools_changed=tools_hash != current_tools_hash,
-                    reteach=reteach),
+                conn, prompt,
                 timeout_seconds, tools=tools, tool_choice=tool_choice,
                 model=canonical_model, effort=effort,
-                media_messages=system_update + delta)
+                media_messages=(delta if full_transcript
+                                else system_update + delta),
+                on_dispatch=on_dispatch)
         except BaseException as exc:
             # Prompt phase (not configure): the turn may already be
             # recorded in the session. Caller marks it uncertain so a
@@ -3881,35 +4272,81 @@ class OpenCodeBridgeClient:
         """Divergence: seed a RETAINED candidate session with the
         divergent (e.g. Hermes-compacted) transcript. Main stays
         intact until a later turn extends candidate (promote) or main
-        (drop candidate). Old candidate, if any, is deleted only
-        after the new candidate prompt succeeds."""
+        (drop candidate).
+
+        Retention happens at dispatch, not before configure/gate:
+        a pre-prompt failure sent nothing, so the old candidate
+        stays intact and the empty new session is deleted.  At
+        dispatch the new candidate + in-flight fingerprint are
+        persisted and the old candidate is pending-delete/closed
+        in that same durable state, so an interrupted replacement
+        seed orphans neither session; the steering retry recovers
+        on this same candidate."""
         if self._conn_mode(pooled.conn) != self.mode:
             # Shared workspace flips to this mode for the candidate
             # subprocess; retire the opposite-protocol main
             # subprocess first (session resumable, re-taught later).
             self._retire_main_conn(pooled)
+        if pooled.candidate_conn is not None and \
+                self._conn_mode(pooled.candidate_conn) != self.mode:
+            # Opposite-protocol old candidate must not keep using
+            # the flipped workspace; retire to resumable state so a
+            # pre-prompt failure can still restore it.
+            self._retire_candidate_conn(pooled)
         conn = self._companion_connection(
             timeout_seconds, pooled.conn.workspace,
             tools=tools, tool_choice=tool_choice)
         conn.busy = True
+        pooled.workspace_mode = self.mode
+        old_conn, old_state = pooled.candidate_conn, pooled.candidate_state
+        retired = set()
+        dispatched = False
+        def retain_at_dispatch():
+            nonlocal dispatched
+            dispatched = True
+            pooled.set_candidate(conn, incoming, "", canonical_model,
+                                 effort, _hash_json(tools),
+                                 mode=self.mode)
+            self._mark_inflight(pooled, incoming, candidate=True)
+            pooled.workspace_mode = self.mode
+            if old_conn is not None:
+                self._adopt_conn(old_conn)
+                self._pending_delete(pooled, old_conn.sid)
+                retired.add(old_conn.sid)
+            elif old_state:
+                self._pending_delete(
+                    pooled, old_state.get("sessionId"))
+                retired.add(old_state.get("sessionId"))
+            # New candidate + old-candidate pending-delete durable
+            # together, before the prompt frame is dispatched.
+            _write_state(pooled)
+            if old_conn is not None:
+                old_conn.close(delete_session=False,
+                               remove_workspace=False)
         try:
             self._configure(conn, canonical_model, effort, timeout_seconds)
             outcome = self._prompt_on(
                 conn, self._seed_prompt(conn, messages, tools, tool_choice),
                 timeout_seconds, tools=tools, tool_choice=tool_choice,
                 model=canonical_model, effort=effort,
-                media_messages=messages)
+                media_messages=messages, on_dispatch=retain_at_dispatch)
             answer, reasoning = outcome
         except BaseException:
-            if not conn.close(delete_session=True, remove_workspace=False):
-                self._pending_delete(pooled, conn.sid)
-                _write_state(pooled)
+            if dispatched:
+                # Keep candidate + in-flight fingerprint durable;
+                # the subprocess may be dead, resume by sid on the
+                # retry.  Old candidate already pending-delete.
+                self._note_prompt_failure(pooled, conn, candidate=True)
+            else:
+                # Pre-prompt (configure/media gate): nothing sent,
+                # old candidate untouched, empty session deleted.
+                conn.busy = False
+                self._close_unretained(pooled, conn)
             raise
         finally:
             conn.busy = False
         pooled.workspace_mode = self.mode
         pooled.pending_system = []
-        old_conn, old_state = pooled.candidate_conn, pooled.candidate_state
         pooled.set_candidate(conn, incoming, answer, canonical_model,
                              effort, _hash_json(tools), mode=self.mode)
         pooled.candidate_parked = outcome.parked
@@ -3917,15 +4354,6 @@ class OpenCodeBridgeClient:
             outcome.parked.sent_hashes = _message_hashes(incoming)
             outcome.parked.sent_roles = _message_roles(incoming)
             pooled.candidate_uncertain = True
-        retired = set()
-        if old_conn is not None:
-            self._adopt_conn(old_conn)  # creating client may be cancelled
-            self._pending_delete(pooled, old_conn.sid)
-            retired.add(old_conn.sid)
-            old_conn.close(delete_session=False, remove_workspace=False)
-        elif old_state:
-            self._pending_delete(pooled, old_state.get("sessionId"))
-            retired.add(old_state.get("sessionId"))
         # New candidate durable before old candidate is deleted.
         self._persist_then_flush(pooled, timeout_seconds, only=retired)
         _diag("candidate", pooled.scope, pooled.hermes_session_id,
@@ -3934,13 +4362,20 @@ class OpenCodeBridgeClient:
 
     def _promote_candidate(self, pooled, *, delta, system_update,
                            canonical_model, effort, messages, incoming,
-                           tools, tool_choice, timeout_seconds):
+                           tools, tool_choice, timeout_seconds,
+                           promote=True, full_transcript=False):
         """Incoming extends candidate: delta on candidate, then swap
         it to main and delete old main exactly once, after success.
         A dead live candidate is resumed by sid; an unreachable one
         (resume failed, or it dies mid-delta) is pending-deleted and
         a fresh candidate is seeded with the full transcript — never
-        a permanently stuck promotion retrying a dead connection."""
+        a permanently stuck promotion retrying a dead connection.
+
+        promote=False is the exact-retry continue: no extension
+        proof, so the candidate answers/continues in place and
+        main is neither swapped nor deleted.  full_transcript is
+        no-output recovery: the full incoming transcript is
+        re-sent as a seed prompt on the candidate session itself."""
         conn = pooled.candidate_conn
         if conn is not None and self._conn_mode(conn) != self.mode:
             # Candidate connection belongs to the other protocol:
@@ -3976,6 +4411,12 @@ class OpenCodeBridgeClient:
                 "effort": pooled.candidate_effort,
                 "toolsHash": pooled.candidate_tools_hash,
                 "mode": pooled.candidate_mode,
+                "uncertain": bool(pooled.candidate_uncertain),
+                "inflightHashes": list(
+                    pooled.candidate_inflight_hashes),
+                "inflightRoles": list(pooled.candidate_inflight_roles),
+                "inflightObserved": bool(
+                    pooled.candidate_inflight_observed),
             }
             conn.close(delete_session=False, remove_workspace=False)
             pooled.candidate_conn = None
@@ -4027,6 +4468,13 @@ class OpenCodeBridgeClient:
             pooled.workspace_mode = self.mode
         self._adopt_conn(conn)
         conn.busy = True
+        dispatched = False
+        def mark_at_dispatch():
+            nonlocal dispatched
+            dispatched = True
+            self._mark_inflight(pooled, incoming, candidate=True)
+            pooled.candidate_conn = conn
+            _write_state(pooled)
         try:
             outcome, tools_hash = self._prompt_delta_on(
                 conn, pooled.candidate_model, pooled.candidate_effort,
@@ -4036,27 +4484,41 @@ class OpenCodeBridgeClient:
                 tool_choice=tool_choice, timeout_seconds=timeout_seconds,
                 force_configure=pooled.candidate_needs_configure,
                 reteach=bool(pooled.candidate_mode
-                             and pooled.candidate_mode != self.mode))
-        except (RuntimeError, TimeoutError):
-            if getattr(conn, "_prompt_failed", False) and not conn.dead:
-                pooled.candidate_uncertain = True
-                _write_state(pooled)
-            if not conn.dead:
-                raise
-            # Candidate died mid-delta: the delta may or may not have
-            # landed, so resuming/retrying it could duplicate the
-            # turn. Pending-delete it and seed a fresh candidate
-            # with the full current transcript; main still intact.
-            self._pending_delete(pooled, conn.sid)
-            pooled.clear_candidate()
-            conn.close(delete_session=False, remove_workspace=False)
-            return self._seed_candidate(
-                pooled, model=None, canonical_model=canonical_model,
-                messages=messages, incoming=incoming, tools=tools,
-                tool_choice=tool_choice,
-                timeout_seconds=timeout_seconds, effort=effort)
+                             and pooled.candidate_mode != self.mode),
+                on_dispatch=mark_at_dispatch,
+                full_transcript=full_transcript)
+        except BaseException:
+            if dispatched:
+                # Candidate died/failed mid-delta (steering
+                # interrupt): keep candidate + in-flight
+                # fingerprint + observed flag; the retry recovers
+                # on the resumed candidate session instead of
+                # seeding yet another conversation.
+                pooled.candidate_conn = conn
+                self._note_prompt_failure(pooled, conn, candidate=True)
+            # Pre-prompt (configure/media gate): prior candidate
+            # sent/uncertain/in-flight state is untouched.
+            raise
         finally:
             conn.busy = False
+        if not promote:
+            # Exact-retry continue without extension proof:
+            # candidate stays candidate, main stays main.
+            answer, reasoning = outcome
+            pooled.workspace_mode = self.mode
+            pooled.set_candidate(conn, incoming, answer,
+                                 canonical_model, effort, tools_hash,
+                                 mode=self.mode)
+            pooled.candidate_parked = outcome.parked
+            if outcome.parked is not None:
+                outcome.parked.sent_hashes = _message_hashes(incoming)
+                outcome.parked.sent_roles = _message_roles(incoming)
+                pooled.candidate_uncertain = True
+            _write_state(pooled)
+            _diag("candidate-continue", pooled.scope,
+                  pooled.hermes_session_id, len(incoming), conn.sid,
+                  full_reseed=int(full_transcript))
+            return outcome
         answer, reasoning = outcome
         old_conn = pooled.conn
         pooled.conn = conn
@@ -4088,9 +4550,18 @@ class OpenCodeBridgeClient:
     def _replace_dead_locked(self, pooled, key, *, canonical_model,
                              messages, incoming, tools, tool_choice,
                              timeout_seconds, effort):
-        """Dead main subprocess mid-prompt and resume already failed
-        upstream: seed replacement first, delete old only after the
-        replacement prompt succeeds."""
+        """Dead main session: seed a replacement main with the full
+        transcript.  The replacement is retained as MAIN (never as
+        candidate: the old copy-paste set_candidate clobbered the
+        real candidate, left candidate == main on success, and
+        crashed with no candidate) only at dispatch, after
+        configure/media gate.  At dispatch, old main and any old
+        candidate are pending-delete persisted with the new main +
+        in-flight fingerprint, so an interrupted replacement seed
+        orphans nothing and the steering retry recovers on the
+        replacement session.  A pre-prompt failure leaves pooled
+        (old main, candidate, prior fingerprint) untouched and
+        deletes the empty replacement session."""
         old_conn = pooled.conn
         if _parked_live(pooled.candidate_parked):
             self._abort_candidate_parked(pooled)
@@ -4103,18 +4574,56 @@ class OpenCodeBridgeClient:
             timeout_seconds, old_conn.workspace,
             tools=tools, tool_choice=tool_choice)
         conn.busy = True
+        pooled.workspace_mode = self.mode
+        cand_conn, cand_state = (pooled.candidate_conn,
+                                 pooled.candidate_state)
+        dispatched = False
+        def retain_at_dispatch():
+            nonlocal dispatched
+            dispatched = True
+            pooled.conn = conn
+            pooled.mode = self.mode
+            pooled.workspace_mode = self.mode
+            pooled.model, pooled.effort = canonical_model, effort
+            pooled.tools_hash = _hash_json(tools)
+            pooled.needs_configure = False
+            pooled.set_sent(incoming, "")
+            self._mark_inflight(pooled, incoming)
+            # Old main + old candidate retire into pending-delete
+            # in the same durable write as the new main binding.
+            if old_conn.sid != conn.sid:
+                self._pending_delete(pooled, old_conn.sid)
+            if cand_conn is not None:
+                self._adopt_conn(cand_conn)
+                self._pending_delete(pooled, cand_conn.sid)
+            elif cand_state:
+                self._pending_delete(
+                    pooled, cand_state.get("sessionId"))
+            pooled.clear_candidate()
+            pooled.candidate_parked = None
+            _write_state(pooled)
+            self._adopt_conn(old_conn)
+            old_conn.close(delete_session=False,
+                           remove_workspace=False)
+            if cand_conn is not None:
+                cand_conn.close(delete_session=False,
+                                remove_workspace=False)
         try:
             self._configure(conn, canonical_model, effort, timeout_seconds)
             outcome = self._prompt_on(
                 conn, self._seed_prompt(conn, messages, tools, tool_choice),
                 timeout_seconds, tools=tools, tool_choice=tool_choice,
                 model=canonical_model, effort=effort,
-                media_messages=messages)
+                media_messages=messages, on_dispatch=retain_at_dispatch)
             answer, reasoning = outcome
         except BaseException:
-            if not conn.close(delete_session=True, remove_workspace=False):
-                self._pending_delete(pooled, conn.sid)
-                _write_state(pooled)
+            if dispatched:
+                # Replacement main + in-flight fingerprint durable;
+                # subprocess may be dead, resume by sid on retry.
+                self._note_prompt_failure(pooled, conn)
+            else:
+                conn.busy = False
+                self._close_unretained(pooled, conn)
             raise
         finally:
             conn.busy = False
@@ -4129,10 +4638,10 @@ class OpenCodeBridgeClient:
         if outcome.parked is not None:
             outcome.parked.sent_hashes = _message_hashes(incoming)
             outcome.parked.sent_roles = _message_roles(incoming)
-        pooled.set_sent(incoming, answer)
+        pooled.set_sent(incoming, answer)  # clears stale in-flight
+        pooled.clear_candidate()
+        pooled.candidate_parked = None
         pooled.pending_system = []
-        self._pending_delete(pooled, old_conn.sid)
-        old_conn.close(delete_session=False, remove_workspace=False)
         self._persist_then_flush(pooled, timeout_seconds)
         _diag("replace-dead", pooled.scope, pooled.hermes_session_id,
               len(incoming), conn.sid)
@@ -4348,6 +4857,14 @@ class OpenCodeBridgeClient:
         match (system may change, rides delta). Fork signature ->
         ACP fork. Divergence -> retained candidate seeded with the
         divergent transcript; promotion/drop on the next proof."""
+        _had_parked = {"main": pooled.parked is not None,
+                       "candidate": pooled.candidate_parked is not None}
+        # Steer while parked with no prior cancel: the parked
+        # prompt is aborted in this loop (transcript mismatch),
+        # and recovery below must still be allowed the
+        # sent-fingerprint fallback for that kind instead of
+        # reseeding a candidate and losing the steer row.
+        _parked_aborted = {"main": False, "candidate": False}
         # Parked companion continuation first: tool results resume
         # the blocked prompt, never a new delta/seed.
         for kind in ("fork", "main", "candidate"):
@@ -4373,10 +4890,12 @@ class OpenCodeBridgeClient:
                 elif kind == "main":
                     pooled.parked = None
                     pooled.uncertain = True
+                    _parked_aborted["main"] = True
                     _write_state(pooled)
                 else:
                     pooled.candidate_parked = None
                     pooled.candidate_uncertain = True
+                    _parked_aborted["candidate"] = True
                     _write_state(pooled)
                 continue
             answer, reasoning = outcome
@@ -4507,6 +5026,12 @@ class OpenCodeBridgeClient:
                     messages=messages, incoming=incoming, tools=tools,
                     tool_choice=tool_choice,
                     timeout_seconds=timeout_seconds, effort=effort)
+            dispatched = False
+            def mark_at_dispatch():
+                nonlocal dispatched
+                dispatched = True
+                self._mark_inflight(pooled, incoming)
+                _write_state(pooled)
             try:
                 outcome, tools_hash = self._prompt_delta_on(
                     pooled.conn, pooled.model, pooled.effort,
@@ -4517,14 +5042,19 @@ class OpenCodeBridgeClient:
                     timeout_seconds=timeout_seconds,
                     force_configure=pooled.needs_configure,
                     reteach=bool(pooled.mode
-                                 and pooled.mode != self.mode))
-            except (RuntimeError, TimeoutError):
-                if getattr(pooled.conn, "_prompt_failed", False):
-                    # Turn may be recorded in main already. Persist
-                    # uncertainty before raising/replacing so a retry
-                    # (even after restart) cannot re-delta it.
-                    pooled.uncertain = True
-                    _write_state(pooled)
+                                 and pooled.mode != self.mode),
+                    on_dispatch=mark_at_dispatch)
+            except BaseException:
+                if not dispatched:
+                    # Configure/media gate: nothing sent, prior
+                    # binding/fingerprint untouched; a dead conn
+                    # resumes the same main session on retry.
+                    raise
+                # Turn may be recorded in main already. Persist
+                # uncertainty + observed before raising/replacing
+                # so a retry (even after restart) cannot re-delta
+                # it or delta-skip an unacked seed.
+                self._note_prompt_failure(pooled, pooled.conn)
                 if not pooled.conn.dead:
                     raise
                 return self._replace_dead_locked(
@@ -4543,7 +5073,7 @@ class OpenCodeBridgeClient:
             if outcome.parked is not None:
                 outcome.parked.sent_hashes = _message_hashes(incoming)
                 outcome.parked.sent_roles = _message_roles(incoming)
-            pooled.set_sent(incoming, answer)
+            pooled.set_sent(incoming, answer)  # clears in-flight
             pooled.pending_system = []
             # Main proved itself: candidate drops to pending, binding
             # persists, only then are pending sessions deleted.
@@ -4555,6 +5085,137 @@ class OpenCodeBridgeClient:
                   len(incoming), pooled.conn.sid,
                   candidate_dropped=int(had_candidate))
             return outcome
+        # Steering/interrupt recovery: the interrupted turn is
+        # already in the main (or candidate) session; delta only
+        # the appended correction/steer/tool rows on that session.
+        # With no observed output, admission was never acked, so
+        # the full incoming transcript is re-sent as a seed prompt
+        # on the SAME session instead (full_reseed).
+        if pooled.uncertain:
+            recovered = self._inflight_delta(
+                messages, incoming, pooled.inflight_hashes,
+                pooled.inflight_roles,
+                observed=pooled.inflight_observed)
+            if recovered is None and (not _had_parked["main"]
+                                      or _parked_aborted["main"]):
+                # Parked abort during tool execution (earlier
+                # cancel, or steer aborted in the loop above with
+                # no prior cancel): sent already holds the segment
+                # transcript, retry appends the assistant tool-call
+                # row + results + steer.  A parked event was
+                # observed, so delta recovery is safe.
+                recovered = self._inflight_delta(
+                    messages, incoming, pooled.sent_hashes,
+                    pooled.sent_roles, observed=True,
+                    parked_fallback=True)
+            if recovered is not None:
+                (rec_delta, rec_system, _exact,
+                 full_reseed) = recovered
+                if not rec_system and pooled.pending_system:
+                    rec_system = list(pooled.pending_system)
+                if not self._ensure_main_mode(
+                        pooled, timeout_seconds, tools, tool_choice):
+                    # Main session gone on resume: replacement seed
+                    # with the full transcript, like the delta path
+                    # (previously this fell through to a candidate
+                    # seed and orphaned the steering recovery).
+                    return self._replace_dead_locked(
+                        pooled, key, canonical_model=canonical_model,
+                        messages=messages, incoming=incoming,
+                        tools=tools, tool_choice=tool_choice,
+                        timeout_seconds=timeout_seconds, effort=effort)
+                dispatched = False
+                def mark_at_dispatch():
+                    nonlocal dispatched
+                    dispatched = True
+                    self._mark_inflight(pooled, incoming)
+                    _write_state(pooled)
+                try:
+                    outcome, tools_hash = self._prompt_delta_on(
+                        pooled.conn, pooled.model, pooled.effort,
+                        pooled.tools_hash,
+                        canonical_model=canonical_model, effort=effort,
+                        delta=rec_delta, system_update=rec_system,
+                        tools=tools, tool_choice=tool_choice,
+                        timeout_seconds=timeout_seconds,
+                        force_configure=pooled.needs_configure,
+                        reteach=bool(pooled.mode
+                                     and pooled.mode != self.mode),
+                        on_dispatch=mark_at_dispatch,
+                        full_transcript=full_reseed)
+                except BaseException as exc:
+                    if dispatched:
+                        self._note_prompt_failure(pooled, pooled.conn)
+                        if (isinstance(exc, RuntimeError)
+                                and pooled.conn.dead
+                                and not self._is_cancelled(
+                                    self._current_token())):
+                            # Session died mid-recovery (e.g.
+                            # parked executor abort took the
+                            # subprocess with it): replacement
+                            # seed with the full transcript, like
+                            # the delta path, instead of failing
+                            # a turn Hermes will only retry into
+                            # the same dead session.
+                            return self._replace_dead_locked(
+                                pooled, key,
+                                canonical_model=canonical_model,
+                                messages=messages, incoming=incoming,
+                                tools=tools, tool_choice=tool_choice,
+                                timeout_seconds=timeout_seconds,
+                                effort=effort)
+                    # Pre-prompt: prior in-flight/sent fingerprint
+                    # preserved for the next retry.
+                    raise
+                answer, reasoning = outcome
+                pooled.model, pooled.effort = canonical_model, effort
+                pooled.mode = self.mode
+                pooled.workspace_mode = self.mode
+                pooled.tools_hash = tools_hash
+                pooled.needs_configure = False
+                pooled.uncertain = outcome.parked is not None
+                pooled.parked = outcome.parked
+                if outcome.parked is not None:
+                    outcome.parked.sent_hashes = _message_hashes(incoming)
+                    outcome.parked.sent_roles = _message_roles(incoming)
+                pooled.set_sent(incoming, answer)  # clears in-flight
+                pooled.pending_system = []
+                self._drop_candidate(pooled, timeout_seconds)
+                self._persist_then_flush(pooled, timeout_seconds)
+                _diag("steer-recovery", pooled.scope,
+                      pooled.hermes_session_id, len(incoming),
+                      pooled.conn.sid, full_reseed=int(full_reseed))
+                return outcome
+        if pooled.candidate_uncertain and (
+                pooled.candidate_conn is not None
+                or pooled.candidate_state):
+            recovered = self._inflight_delta(
+                messages, incoming, pooled.candidate_inflight_hashes,
+                pooled.candidate_inflight_roles,
+                observed=pooled.candidate_inflight_observed)
+            if recovered is None and (not _had_parked["candidate"]
+                                      or _parked_aborted["candidate"]):
+                # Candidate parked abort (earlier cancel or steer
+                # aborted in-loop): candidate sent holds the
+                # segment transcript; delta results + steer on the
+                # candidate, exactly like the main fallback.
+                recovered = self._inflight_delta(
+                    messages, incoming, pooled.candidate_hashes,
+                    pooled.candidate_roles, observed=True,
+                    parked_fallback=True)
+            if recovered is not None:
+                (rec_delta, rec_system, exact_continue,
+                 full_reseed) = recovered
+                return self._promote_candidate(
+                    pooled, delta=rec_delta, system_update=rec_system,
+                    canonical_model=canonical_model, effort=effort,
+                    messages=messages, incoming=incoming, tools=tools,
+                    tool_choice=tool_choice,
+                    timeout_seconds=timeout_seconds,
+                    # Exact retry without extension proof must not
+                    # promote/delete main; continue candidate only.
+                    promote=not exact_continue,
+                    full_transcript=full_reseed)
         # Divergence / nothing new.
         mismatch = (_mismatch_detail(pooled.sent, incoming)
                     if pooled.sent else
@@ -4820,6 +5481,16 @@ class OpenCodeBridgeClient:
                             pooled.pending_delete_sids = list(
                                 state.get("pendingDeleteSids") or [])
                             pooled.uncertain = bool(state.get("uncertain"))
+                            pooled.inflight_hashes = list(
+                                state.get("inflightHashes") or [])
+                            pooled.inflight_roles = list(
+                                state.get("inflightRoles") or [])
+                            # Legacy state without the flag: treat
+                            # as unobserved (full same-session
+                            # re-prompt), never delta-skip a seed
+                            # whose admission was never acked.
+                            pooled.inflight_observed = bool(
+                                state.get("inflightObserved"))
                             candidate = state.get("candidate")
                             if isinstance(candidate, dict):
                                 pooled.candidate_state = candidate
@@ -4836,6 +5507,12 @@ class OpenCodeBridgeClient:
                                     candidate.get("toolsHash") or "")
                                 pooled.candidate_uncertain = bool(
                                     candidate.get("uncertain"))
+                                pooled.candidate_inflight_hashes = list(
+                                    candidate.get("inflightHashes") or [])
+                                pooled.candidate_inflight_roles = list(
+                                    candidate.get("inflightRoles") or [])
+                                pooled.candidate_inflight_observed = bool(
+                                    candidate.get("inflightObserved"))
                                 pooled.candidate_mode = candidate.get("mode")
                             self._retain_undeleted(pooled, conn)
                             _diag("resume", scope, hermes_session_id,
@@ -4874,6 +5551,39 @@ class OpenCodeBridgeClient:
                             # Unreachable old session is pending-delete,
                             # flushed only after a later extension proof.
                             conn.busy = True
+                            # Binding + in-flight fingerprint are
+                            # persisted at dispatch (after configure
+                            # + media gate), never before: a
+                            # pre-prompt failure sent nothing and
+                            # must leave any prior binding untouched,
+                            # while a steering interrupt after
+                            # dispatch resumes this same session and
+                            # recovers the correction on it instead
+                            # of seeding a new conversation and
+                            # losing the steering row from both chats.
+                            pooled = _Pooled(conn, canonical_model, effort,
+                                             _hash_json(tools))
+                            pooled.mode = self.mode
+                            pooled.workspace_mode = self.mode
+                            pooled.scope = scope
+                            pooled.hermes_session_id = hermes_session_id
+                            pooled.set_sent(incoming, "")
+                            if state and state.get("_resume_failed_sid"):
+                                self._pending_delete(
+                                    pooled, state["_resume_failed_sid"])
+                                for sid in state.get("pendingDeleteSids") or []:
+                                    self._pending_delete(pooled, sid)
+                                candidate = state.get("candidate")
+                                if isinstance(candidate, dict):
+                                    self._pending_delete(
+                                        pooled, candidate.get("sessionId"))
+                            self._retain_undeleted(pooled, conn)
+                            dispatched = False
+                            def mark_at_dispatch():
+                                nonlocal dispatched
+                                dispatched = True
+                                self._mark_inflight(pooled, incoming)
+                                _write_state(pooled)
                             try:
                                 self._configure(conn, canonical_model, effort,
                                                 timeout_seconds)
@@ -4883,39 +5593,34 @@ class OpenCodeBridgeClient:
                                     timeout_seconds,
                                     tools=tools, tool_choice=tool_choice,
                                     model=canonical_model, effort=effort,
-                                    media_messages=messages)
+                                    media_messages=messages,
+                                    on_dispatch=mark_at_dispatch)
                                 answer, reasoning = outcome
                             except BaseException:
-                                conn.close(delete_session=True,
-                                           remove_workspace=False)
+                                if dispatched:
+                                    self._note_prompt_failure(
+                                        pooled, conn)
+                                else:
+                                    # Nothing sent: delete the empty
+                                    # seed session; prior binding on
+                                    # disk stays exactly as it was.
+                                    conn.busy = False
+                                    if not conn.close(
+                                            delete_session=True,
+                                            remove_workspace=False):
+                                        conn.undeleted_sids.append(
+                                            conn.sid)
+                                        self._retain_undeleted_in_state(
+                                            conn, state)
                                 raise
                             finally:
                                 conn.busy = False
-                            pooled = _Pooled(conn, canonical_model, effort,
-                                            _hash_json(tools))
-                            pooled.mode = self.mode
-                            pooled.workspace_mode = self.mode
-                            pooled.scope = scope
-                            pooled.hermes_session_id = hermes_session_id
                             pooled.set_sent(incoming, answer)
                             pooled.parked = outcome.parked
                             pooled.uncertain = outcome.parked is not None
                             if outcome.parked is not None:
                                 outcome.parked.sent_hashes = _message_hashes(incoming)
                                 outcome.parked.sent_roles = _message_roles(incoming)
-                            if state and state.get("_resume_failed_sid"):
-                                self._pending_delete(
-                                    pooled, state["_resume_failed_sid"])
-                                for sid in state.get("pendingDeleteSids") or []:
-                                    self._pending_delete(pooled, sid)
-                                # The persisted candidate is not carried
-                                # into the replacement binding: pending-
-                                # delete it too, never drop it silently.
-                                candidate = state.get("candidate")
-                                if isinstance(candidate, dict):
-                                    self._pending_delete(
-                                        pooled, candidate.get("sessionId"))
-                            self._retain_undeleted(pooled, conn)
                             _write_state(pooled)
                             _diag("seed", scope, hermes_session_id,
                                   len(incoming), conn.sid,

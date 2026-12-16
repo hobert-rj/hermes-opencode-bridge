@@ -237,7 +237,7 @@ def _cache_records():
         try:
             if not db.is_file():
                 continue
-            con = sqlite3.connect("file:" + quote(str(db)) + "?mode=ro", uri=True, timeout=2.0)
+            con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
             try:
                 row = con.execute(
                     "SELECT value FROM kv WHERE key LIKE 'models-dev:%:catalog' "

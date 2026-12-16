@@ -416,6 +416,16 @@ class AuditRegressionTests(unittest.TestCase):
     call = SessionReuseTests.call
 
     def test_tools_change_reuses_session_updates_schemas_in_delta(self):
+        # Full catalog: other_tool is offered directly (compact
+        # catalog would expose branch_* instead).  Set explicitly
+        # so the test does not depend on suite ordering/env leaks.
+        saved = os.environ.get("HERMES_OPENCODE_BRIDGE_CATALOG")
+        os.environ["HERMES_OPENCODE_BRIDGE_CATALOG"] = "full"
+        self.addCleanup(
+            lambda: os.environ.pop(
+                "HERMES_OPENCODE_BRIDGE_CATALOG", None)
+            if saved is None else os.environ.__setitem__(
+                "HERMES_OPENCODE_BRIDGE_CATALOG", saved))
         m1 = [{"role": "user", "content": "hi"}]
         r1 = self.call(m1)
         other = [{"type": "function", "function": {"name": "other_tool", "parameters": {"type": "object"}}}]
@@ -942,12 +952,19 @@ class ReviewBugRegressionTests(unittest.TestCase):
         self.assertIn(prompts[0]["session"], self.deletes())
 
     def test_candidate_dies_mid_delta_reseeds(self):
+        # Steering semantics: candidate death mid-delta retains the
+        # candidate; retry with appended steer promotes the SAME
+        # candidate session instead of seeding a new conversation.
+        # No output was observed from the dying delta, so admission
+        # is unacked and the retry re-sends the FULL transcript on
+        # that same candidate session (not delta-only).
         self.call([{"role": "user", "content": "before compress"}])
         compacted = [{"role": "user", "content": "SUMMARY"},
                      {"role": "user", "content": "after compress"}]
         rc = self.call(compacted)
         pooled = next(iter(acp._POOL.values()))
         old_candidate_sid = pooled.candidate_conn.sid
+        real_request = pooled.candidate_conn.request
         def dying_request(*args, **kwargs):
             pooled.candidate_conn.dead = True
             raise RuntimeError("OpenCode ACP exited before replying")
@@ -955,15 +972,22 @@ class ReviewBugRegressionTests(unittest.TestCase):
         extended = compacted + [
             {"role": "assistant", "content": rc.choices[0].message.content},
             {"role": "user", "content": "continue"}]
-        r2 = self.call(extended)
+        with self.assertRaises(RuntimeError):
+            self.call(extended)
+        pooled.candidate_conn.request = real_request
+        pooled.candidate_conn.dead = False
+        r2 = self.call(extended + [
+            {"role": "assistant", "content": "", "hidden": True},
+            {"role": "user", "content": "c",
+             "api_content": "[System note: redirected] c"}])
         prompts = self.prompts()
-        self.assertNotEqual(prompts[2]["session"], old_candidate_sid)
-        self.assertIn("SUMMARY", prompts[2]["text"])  # fresh candidate seed
-        self.assertIn(old_candidate_sid, pooled.pending_delete_sids)
-        self.call(extended + [
-            {"role": "assistant", "content": r2.choices[0].message.content},
-            {"role": "user", "content": "promote now"}])
-        self.assertIn(old_candidate_sid, self.deletes())
+        self.assertEqual(prompts[-1]["session"], old_candidate_sid)
+        self.assertIn("redirected", prompts[-1]["text"])
+        self.assertIn("SUMMARY", prompts[-1]["text"])  # full re-prompt
+        pooled = next(iter(acp._POOL.values()))
+        self.assertEqual(pooled.conn.sid, old_candidate_sid)  # promoted
+        self.assertIsNone(pooled.candidate_conn)
+        self.assertEqual(pooled.inflight_hashes, [])
 
     # H4: durable workspace never rmtree'd on connection init failure.
     def test_connect_pooled_init_failure_preserves_binding(self):
@@ -1305,3 +1329,408 @@ class ReviewBugRegressionTests(unittest.TestCase):
             real_close(delete_session=True, remove_workspace=False)
         self.assertIsNone(pooled.candidate_conn)
         self.assertIn(candidate_sid, pooled.pending_delete_sids)
+
+
+class SteeringReviewTests(unittest.TestCase):
+    """0.5.3 review blockers: replace-dead, dispatch-time
+    in-flight, parked steer, exact candidate, droppable rows."""
+    client = SessionReuseTests.client
+    records = SessionReuseTests.records
+    call = SessionReuseTests.call
+    call_scenario = ReviewBugRegressionTests.call_scenario
+
+    def setUp(self):
+        SessionReuseTests.setUp(self)
+        self._saved_catalog = os.environ.get(
+            "HERMES_OPENCODE_BRIDGE_CATALOG")
+        os.environ["HERMES_OPENCODE_BRIDGE_CATALOG"] = "full"
+
+    def tearDown(self):
+        if self._saved_catalog is None:
+            os.environ.pop("HERMES_OPENCODE_BRIDGE_CATALOG", None)
+        else:
+            os.environ["HERMES_OPENCODE_BRIDGE_CATALOG"] = (
+                self._saved_catalog)
+        SessionReuseTests.tearDown(self)
+    prompts = ReviewBugRegressionTests.prompts
+    deletes = ReviewBugRegressionTests.deletes
+    kill_pool = ReviewBugRegressionTests.kill_pool
+
+    @staticmethod
+    def redirect(base, steer="c"):
+        return base + [
+            {"role": "assistant", "content": "", "hidden": True},
+            {"role": "user", "content": steer,
+             "api_content": "[System note: redirected] " + steer}]
+
+    def interrupt_call(self, messages, scenario="slow", scope="scope-1"):
+        item = self.client(scenario)
+        errors = []
+        def run():
+            try:
+                item.chat.completions.create(
+                    model="opencode__deepseek-v4.1-flash-free",
+                    messages=messages, tools=TOOLS, timeout=10,
+                    hermes_cache_scope_id=scope)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        before = len(self.prompts())
+        thread = threading.Thread(target=run)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and len(self.prompts()) <= before:
+            time.sleep(0.01)
+        self.assertGreater(len(self.prompts()), before)
+        item.cancel()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(errors)
+
+    # 1. _replace_dead_locked success, no candidate.
+    def test_replace_dead_success_no_candidate(self):
+        m1 = [{"role": "user", "content": "main history"}]
+        r1 = self.call(m1)
+        pooled = next(iter(acp._POOL.values()))
+        old_sid = pooled.conn.sid
+        m2 = m1 + [{"role": "assistant",
+                    "content": r1.choices[0].message.content},
+                   {"role": "user", "content": "next"}]
+        outcome = self.client()._replace_dead_locked(
+            pooled, next(iter(acp._POOL)),
+            canonical_model="opencode/deepseek-v4.1-flash-free",
+            messages=m2, incoming=acp._canonical_messages(m2),
+            tools=TOOLS, tool_choice=None, timeout_seconds=10,
+            effort=None)
+        self.assertIn("FAKE_ACP_OK", outcome[0])
+        self.assertNotEqual(pooled.conn.sid, old_sid)
+        self.assertIsNone(pooled.candidate_conn)
+        self.assertIsNone(pooled.candidate_state)
+        self.assertEqual(pooled.inflight_hashes, [])
+        self.assertFalse(pooled.uncertain)
+        self.assertIn(old_sid, self.deletes())
+        state = json.loads((Path(pooled.conn.workspace)
+                            / "bridge-session.json").read_text())
+        self.assertEqual(state["sessionId"], pooled.conn.sid)
+        self.assertIsNone(state["candidate"])
+
+    # 1. _replace_dead_locked success with a live candidate:
+    # candidate must not be clobbered into candidate == main.
+    def test_replace_dead_success_with_candidate(self):
+        m1 = [{"role": "user", "content": "main history"}]
+        r1 = self.call(m1)
+        self.call([{"role": "user", "content": "side stream"}])
+        pooled = next(iter(acp._POOL.values()))
+        old_sid, candidate_sid = pooled.conn.sid, pooled.candidate_conn.sid
+        pooled.inflight_hashes = ["0" * 64]  # stale, must clear
+        pooled.inflight_roles = ["user"]
+        m2 = m1 + [{"role": "assistant",
+                    "content": r1.choices[0].message.content},
+                   {"role": "user", "content": "next"}]
+        self.client()._replace_dead_locked(
+            pooled, next(iter(acp._POOL)),
+            canonical_model="opencode/deepseek-v4.1-flash-free",
+            messages=m2, incoming=acp._canonical_messages(m2),
+            tools=TOOLS, tool_choice=None, timeout_seconds=10,
+            effort=None)
+        self.assertNotIn(pooled.conn.sid, (old_sid, candidate_sid))
+        self.assertIsNone(pooled.candidate_conn)
+        self.assertEqual(pooled.inflight_hashes, [])
+        self.assertIn(old_sid, self.deletes())
+        self.assertIn(candidate_sid, self.deletes())
+
+    # 2. Pre-prompt configure failure: main delta.
+    def test_preprompt_configure_failure_main_delta(self):
+        m1 = [{"role": "user", "content": "main history"}]
+        r1 = self.call(m1)
+        pooled = next(iter(acp._POOL.values()))
+        main_sid = pooled.conn.sid
+        m2 = m1 + [{"role": "assistant",
+                    "content": r1.choices[0].message.content},
+                   {"role": "user", "content": "next"}]
+        real_request = pooled.conn.request
+        def failing_configure(method, *args, **kwargs):
+            if method == "session/set_config_option":
+                raise RuntimeError("configure unconfirmed; no prompt sent")
+            return real_request(method, *args, **kwargs)
+        pooled.conn.request = failing_configure
+        try:
+            with self.assertRaises(RuntimeError):
+                self.client().chat.completions.create(
+                    model="opencode__nemotron-3.5-super-vl-free",
+                    messages=m2, tools=TOOLS, timeout=10,
+                    hermes_cache_scope_id="scope-1")
+        finally:
+            pooled.conn.request = real_request
+        self.assertFalse(pooled.uncertain)
+        self.assertEqual(pooled.inflight_hashes, [])
+        self.assertEqual(len(self.prompts()), 1)  # nothing dispatched
+        self.call(m2)  # retry deltas the same main session
+        self.assertEqual(self.prompts()[-1]["session"], main_sid)
+        self.assertIn("next", self.prompts()[-1]["text"])
+        self.assertNotIn("main history", self.prompts()[-1]["text"])
+
+    # 2. Pre-prompt configure failure: candidate seed keeps the
+    # old candidate, deletes the empty new session.
+    def test_preprompt_configure_failure_candidate_seed(self):
+        self.call([{"role": "user", "content": "main history"}])
+        self.call([{"role": "user", "content": "side one"}])
+        pooled = next(iter(acp._POOL.values()))
+        candidate_sid = pooled.candidate_conn.sid
+        news_before = [r["session"] for r in self.records()
+                       if r["event"] == "session/new"]
+        with self.assertRaises(RuntimeError):
+            self.client("unconfirmed-model").chat.completions.create(
+                model="opencode__nemotron-3.5-super-vl-free",
+                messages=[{"role": "user", "content": "side two"}],
+                tools=TOOLS, timeout=10, hermes_cache_scope_id="scope-1")
+        self.assertEqual(pooled.candidate_conn.sid, candidate_sid)
+        self.assertFalse(pooled.candidate_uncertain)
+        self.assertEqual(pooled.candidate_inflight_hashes, [])
+        news = [r["session"] for r in self.records()
+                if r["event"] == "session/new"]
+        self.assertEqual(len(news), len(news_before) + 1)
+        self.assertIn(news[-1], self.deletes())  # empty not orphaned
+
+    # 2. Pre-prompt configure failure: candidate promote.
+    def test_preprompt_configure_failure_candidate_promote(self):
+        self.call([{"role": "user", "content": "before compress"}])
+        compacted = [{"role": "user", "content": "SUMMARY"},
+                     {"role": "user", "content": "after compress"}]
+        rc = self.call(compacted)
+        pooled = next(iter(acp._POOL.values()))
+        main_sid, candidate_sid = pooled.conn.sid, pooled.candidate_conn.sid
+        extended = compacted + [
+            {"role": "assistant", "content": rc.choices[0].message.content},
+            {"role": "user", "content": "continue"}]
+        real_request = pooled.candidate_conn.request
+        def failing_configure(method, *args, **kwargs):
+            if method == "session/set_config_option":
+                raise RuntimeError("configure unconfirmed; no prompt sent")
+            return real_request(method, *args, **kwargs)
+        pooled.candidate_conn.request = failing_configure
+        try:
+            with self.assertRaises(RuntimeError):
+                self.client().chat.completions.create(
+                    model="opencode__nemotron-3.5-super-vl-free",
+                    messages=extended, tools=TOOLS, timeout=10,
+                    hermes_cache_scope_id="scope-1")
+        finally:
+            pooled.candidate_conn.request = real_request
+        self.assertEqual(pooled.conn.sid, main_sid)
+        self.assertEqual(pooled.candidate_conn.sid, candidate_sid)
+        self.assertFalse(pooled.candidate_uncertain)
+        self.assertEqual(pooled.candidate_inflight_hashes, [])
+        self.assertNotIn(main_sid, self.deletes())
+        pooled.inflight_hashes = ["0" * 64]  # stale main in-flight
+        pooled.inflight_roles = ["user"]
+        self.call(extended)  # retry promotes, clears stale in-flight
+        self.assertEqual(pooled.conn.sid, candidate_sid)
+        self.assertEqual(pooled.inflight_hashes, [])
+        self.assertIn(main_sid, self.deletes())
+
+    # 2. Pre-prompt configure failure: main seed leaves no
+    # binding and deletes the empty session; retry seeds cleanly.
+    def test_preprompt_configure_failure_main_seed(self):
+        with self.assertRaises(RuntimeError):
+            self.call_scenario([{"role": "user", "content": "hi"}],
+                               "unconfirmed-model")
+        self.assertEqual(self.prompts(), [])
+        news = [r["session"] for r in self.records()
+                if r["event"] == "session/new"]
+        self.assertEqual(len(news), 1)
+        self.assertIn(news[0], self.deletes())
+        states = list(Path(self.tmp.name).rglob("bridge-session.json"))
+        self.assertEqual(states, [])
+        self.call([{"role": "user", "content": "hi"}])
+        self.assertEqual(len(self.prompts()), 1)
+        self.assertNotEqual(self.prompts()[0]["session"], news[0])
+
+    # 4. Steer while parked, no prior cancel: sent fallback.
+    def test_steer_while_parked_main_no_prior_cancel(self):
+        result = self.call_scenario(
+            [{"role": "user", "content": "check"}], "companion-tool-once")
+        call = result.choices[0].message.tool_calls[0]
+        pooled = next(iter(acp._POOL.values()))
+        main_sid = pooled.conn.sid
+        self.assertIsNotNone(pooled.parked)
+        result2 = self.call_scenario(
+            [{"role": "user", "content": "check"},
+             {"role": "assistant", "content": "", "tool_calls": [
+                 {"id": call.id, "type": "function", "function": {
+                     "name": "check_connection",
+                     "arguments": '{"status": "ok"}'}}]},
+             {"role": "tool", "tool_call_id": call.id,
+              "content": "connected"},
+             {"role": "user", "content": "steer instead"}],
+            "companion-tool-once")
+        prompts = self.prompts()
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[-1]["session"], main_sid)
+        self.assertIn("connected", prompts[-1]["text"])
+        self.assertIn("steer instead", prompts[-1]["text"])
+        self.assertIsNone(pooled.candidate_conn)  # no candidate reseed
+
+    # 4. Steer while candidate parked, no prior cancel.
+    def test_steer_while_parked_candidate_no_prior_cancel(self):
+        m1 = [{"role": "user", "content": "main history"}]
+        r1 = self.call(m1)
+        # Complete main, then divergent candidate parks on a tool.
+        divergent = [{"role": "user", "content": "check side"}]
+        result = self.call_scenario(divergent, "companion-tool-once")
+        call = result.choices[0].message.tool_calls[0]
+        pooled = next(iter(acp._POOL.values()))
+        main_sid = pooled.conn.sid
+        candidate_sid = pooled.candidate_conn.sid
+        self.assertIsNotNone(pooled.candidate_parked)
+        self.call_scenario(
+            divergent + [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": call.id, "type": "function", "function": {
+                        "name": "check_connection",
+                        "arguments": '{"status": "ok"}'}}]},
+                {"role": "tool", "tool_call_id": call.id,
+                 "content": "connected"},
+                {"role": "user", "content": "steer candidate"}],
+            "companion-tool-once")
+        prompts = self.prompts()
+        self.assertEqual(prompts[-1]["session"], candidate_sid)
+        self.assertIn("connected", prompts[-1]["text"])
+        self.assertIn("steer candidate", prompts[-1]["text"])
+        # Extension proof: candidate promoted, old main deleted.
+        self.assertEqual(pooled.conn.sid, candidate_sid)
+        self.assertIn(main_sid, self.deletes())
+
+    # 5. Interrupted replacement candidate seed: old candidate is
+    # pending-delete persisted at retention, never orphaned.
+    def test_interrupted_candidate_seed_pending_deletes_old(self):
+        self.call([{"role": "user", "content": "main history"}])
+        self.call([{"role": "user", "content": "side one"}])
+        pooled = next(iter(acp._POOL.values()))
+        old_candidate_sid = pooled.candidate_conn.sid
+        self.interrupt_call([{"role": "user", "content": "side two"}])
+        pooled = next(iter(acp._POOL.values()))
+        self.assertNotEqual(pooled.candidate_conn.sid, old_candidate_sid)
+        self.assertIn(old_candidate_sid, pooled.pending_delete_sids)
+        state = json.loads((Path(pooled.conn.workspace)
+                            / "bridge-session.json").read_text())
+        self.assertIn(old_candidate_sid, state["pendingDeleteSids"])
+        self.assertEqual(state["candidate"]["sessionId"],
+                         pooled.candidate_conn.sid)
+        self.assertTrue(state["candidate"]["inflightHashes"])
+        self.assertFalse(state["candidate"]["inflightObserved"])
+        # No-output steer retry: full transcript on the SAME new
+        # candidate, extension proof promotes it, and both the old
+        # candidate and old main are deleted (never orphaned).
+        main_sid = pooled.conn.sid
+        new_candidate_sid = pooled.candidate_conn.sid
+        self.call(self.redirect(
+            [{"role": "user", "content": "side two"}]))
+        self.assertEqual(pooled.conn.sid, new_candidate_sid)
+        self.assertEqual(self.prompts()[-1]["session"],
+                         new_candidate_sid)
+        self.assertIn("side two", self.prompts()[-1]["text"])
+        self.assertIn(old_candidate_sid, self.deletes())
+        self.assertIn(main_sid, self.deletes())
+
+    # 6. Steer recovery with _ensure_main_mode False replaces dead.
+    def test_steer_recovery_ensure_false_replace_dead(self):
+        m1 = [{"role": "user", "content": "main history"}]
+        self.call(m1)
+        pooled = next(iter(acp._POOL.values()))
+        old_sid = pooled.conn.sid
+        pooled.uncertain = True
+        incoming = acp._canonical_messages(m1)
+        pooled.inflight_hashes = acp._message_hashes(incoming)
+        pooled.inflight_roles = acp._message_roles(incoming)
+        pooled.inflight_observed = True
+        item = self.client()
+        item._ensure_main_mode = lambda *a, **k: False
+        result = item.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=self.redirect(m1), tools=TOOLS, timeout=10,
+            hermes_cache_scope_id="scope-1")
+        self.assertIn("FAKE_ACP_OK", result.choices[0].message.content)
+        self.assertNotEqual(pooled.conn.sid, old_sid)
+        self.assertIsNone(pooled.candidate_conn)
+        self.assertIn(old_sid, self.deletes())
+        self.assertIn("main history", self.prompts()[-1]["text"])
+
+    # 7. Exact-retry candidate: continue without promotion, then
+    # a real extension promotes.
+    def test_exact_candidate_retry_no_promotion(self):
+        m1 = [{"role": "user", "content": "main history"}]
+        self.call(m1)
+        pooled = next(iter(acp._POOL.values()))
+        main_sid = pooled.conn.sid
+        divergent = [{"role": "user", "content": "side stream"}]
+        self.interrupt_call(divergent)
+        pooled = next(iter(acp._POOL.values()))
+        candidate_sid = pooled.candidate_conn.sid
+        self.assertTrue(pooled.candidate_uncertain)
+        self.call(divergent)  # exact retry, no extension proof
+        self.assertEqual(pooled.conn.sid, main_sid)  # not promoted
+        self.assertNotIn(main_sid, self.deletes())
+        self.assertEqual(pooled.candidate_conn.sid, candidate_sid)
+        self.assertFalse(pooled.candidate_uncertain)
+        self.assertEqual(self.prompts()[-1]["session"], candidate_sid)
+        self.assertIn("side stream", self.prompts()[-1]["text"])
+        extended = divergent + [
+            {"role": "assistant", "content": "FAKE_ACP_OK"},
+            {"role": "user", "content": "continue"}]
+        self.call(extended)  # extension proof promotes
+        self.assertEqual(pooled.conn.sid, candidate_sid)
+        self.assertIn(main_sid, self.deletes())
+
+    # 7. _inflight_delta droppable-assistant shapes (unit).
+    def test_inflight_delta_shapes(self):
+        base = [{"role": "user", "content": "task"}]
+        incoming = acp._canonical_messages(base)
+        hashes, roles = (acp._message_hashes(incoming),
+                         acp._message_roles(incoming))
+        def recover(messages, **kwargs):
+            return acp.OpenCodeBridgeClient._inflight_delta(
+                messages, acp._canonical_messages(messages),
+                hashes, roles, **kwargs)
+        # Real redirect: hidden placeholder + scaffolded correction.
+        delta, _, exact, full = recover(self.redirect(base))
+        self.assertEqual([m["role"] for m in delta], ["user"])
+        self.assertIn("redirected", delta[0]["api_content"])
+        self.assertFalse(exact); self.assertFalse(full)
+        # Visible partial + scaffolded correction: partial dropped.
+        delta, _, _, _ = recover(base + [
+            {"role": "assistant", "content": "partial answer"},
+            {"role": "user", "content": "c",
+             "api_content": "[System note: redirected] c"}])
+        self.assertEqual([m["role"] for m in delta], ["user"])
+        # Visible assistant + plain user: real row kept in delta.
+        delta, _, _, _ = recover(base + [
+            {"role": "assistant", "content": "complete answer"},
+            {"role": "user", "content": "follow up"}])
+        self.assertEqual([m["role"] for m in delta],
+                         ["assistant", "user"])
+        # Assistant tool calls + results: kept on in-flight path,
+        # dropped only on parked fallback (batch already in session).
+        tool_rows = base + [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "t1", "type": "function", "function": {
+                    "name": "check_connection", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": "ok"},
+            {"role": "user", "content": "steer"}]
+        delta, _, _, _ = recover(tool_rows)
+        self.assertEqual([m["role"] for m in delta],
+                         ["assistant", "tool", "user"])
+        delta, _, _, _ = recover(tool_rows, parked_fallback=True)
+        self.assertEqual([m["role"] for m in delta], ["tool", "user"])
+        # No observed output: full transcript, same-session reseed.
+        messages = self.redirect(base)
+        delta, _, exact, full = recover(messages, observed=False)
+        self.assertEqual(delta, messages)
+        self.assertTrue(full); self.assertFalse(exact)
+        # Exact retry, no output: full + exact-continue.
+        delta, _, exact, full = recover(base, observed=False)
+        self.assertEqual(delta, base)
+        self.assertTrue(full); self.assertTrue(exact)
+        # Exact retry, observed: Continue only.
+        delta, _, exact, full = recover(base, observed=True)
+        self.assertEqual(delta[0]["content"], "Continue.")
+        self.assertTrue(exact); self.assertFalse(full)

@@ -292,6 +292,18 @@ class EndToEndMediaTests(unittest.TestCase):
                 messages=[image_message()], timeout=10,
                 hermes_cache_scope_id="media-gate")
         self.assertEqual(self.prompts(), [])
+        # Pre-prompt gate: no in-flight binding persisted for a
+        # turn that was never dispatched; retry with a vision
+        # model seeds cleanly instead of steer-recovering a
+        # phantom turn.
+        states = list(Path(self.tmp.name).rglob("bridge-session.json"))
+        self.assertEqual(states, [])
+        result = client.chat.completions.create(
+            model="opencode__deepseek-v4.1-flash-free",
+            messages=[image_message()], timeout=10,
+            hermes_cache_scope_id="media-gate")
+        self.assertIn("FAKE_ACP_OK", result.choices[0].message.content)
+        self.assertEqual(len(self.prompts()), 1)
 
 
 def load_profile_module():
