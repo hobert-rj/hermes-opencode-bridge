@@ -513,7 +513,7 @@ class AuditRegressionTests(unittest.TestCase):
                    {"role": "user", "content": "continue new"}])
         prompts = [r for r in self.records() if r["event"] == "prompt"]
         self.assertEqual(prompts[1]["session"], prompts[2]["session"])
-        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "continue new"}')
+        self.assertEqual(prompts[2]["text"], 'continue new')
         deletes = [r["session"] for r in self.records() if r["event"] == "session/delete"]
         self.assertEqual(deletes.count(old_sid), 1)
 
@@ -538,7 +538,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(prompts[1]["session"], prompts[2]["session"])  # candidate promoted
         self.assertEqual(prompts[2]["session"], prompts[3]["session"])
         self.assertIn("summary", prompts[1]["text"])       # candidate seed full once
-        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "next after compress"}')  # promote delta
+        self.assertEqual(prompts[2]["text"], 'next after compress')  # promote delta
         self.assertNotIn("summary", prompts[3]["text"])    # delta after
         deletes = [r["session"] for r in self.records() if r["event"] == "session/delete"]
         self.assertIn(prompts[0]["session"], deletes)      # old main deleted
@@ -690,10 +690,10 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotIn("REMOTE TOOL PROTOCOL", prompts[0]["text"])
         self.assertNotIn("hermes_tool_call", prompts[0]["text"])
         self.assertEqual(prompts[1]["text"],
-                         '{"role": "tool", "content": "result", "tool_call_id": "ws_inspect_1"}')
-        self.assertEqual(prompts[-2]["text"], '{"role": "user", "content": "c"}')
+                         '[TOOL RESULT id=ws_inspect_1]\nresult')
+        self.assertEqual(prompts[-2]["text"], 'c')
         self.assertEqual(prompts[-1]["text"],
-                         '{"role": "user", "content": "what you suggest for windows seemless vm"}')
+                         'what you suggest for windows seemless vm')
 
 
 class FinalPlanTests(unittest.TestCase):
@@ -717,7 +717,7 @@ class FinalPlanTests(unittest.TestCase):
         prompts = [r for r in self.records() if r["event"] == "prompt"]
         self.assertNotEqual(prompts[0]["session"], prompts[1]["session"])
         self.assertEqual(prompts[0]["session"], prompts[2]["session"])
-        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "A next"}')
+        self.assertEqual(prompts[2]["text"], 'A next')
         self.assertEqual(len(acp._POOL), 2)
 
     def test_compression_end_to_end_candidate_promote(self):
@@ -746,7 +746,7 @@ class FinalPlanTests(unittest.TestCase):
         self.call(nxt, session_id="sess-1")
         prompts = [r for r in self.records() if r["event"] == "prompt"]
         self.assertEqual(prompts[2]["session"], prompts[3]["session"])
-        self.assertEqual(prompts[3]["text"], '{"role": "user", "content": "continue compacted"}')
+        self.assertEqual(prompts[3]["text"], 'continue compacted')
         deletes = [r["session"] for r in self.records()
                    if r["event"] == "session/delete"]
         self.assertEqual(deletes.count(prompts[0]["session"]), 1)
@@ -762,7 +762,7 @@ class FinalPlanTests(unittest.TestCase):
                         {"role": "user", "content": "main next"}])
         prompts = [r for r in self.records() if r["event"] == "prompt"]
         self.assertEqual(prompts[0]["session"], prompts[2]["session"])
-        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "main next"}')
+        self.assertEqual(prompts[2]["text"], 'main next')
         deletes = [r["session"] for r in self.records()
                    if r["event"] == "session/delete"]
         self.assertIn(candidate_sid, deletes)
@@ -786,7 +786,7 @@ class FinalPlanTests(unittest.TestCase):
             {"role": "user", "content": "continue"}])
         prompts = [r for r in self.records() if r["event"] == "prompt"]
         self.assertEqual(prompts[1]["session"], prompts[2]["session"])
-        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "continue"}')
+        self.assertEqual(prompts[2]["text"], 'continue')
         deletes = [r["session"] for r in self.records()
                    if r["event"] == "session/delete"]
         self.assertEqual(deletes.count(prompts[0]["session"]), 1)
@@ -917,7 +917,7 @@ class ReviewBugRegressionTests(unittest.TestCase):
             {"role": "user", "content": "continue"}])
         prompts = self.prompts()
         self.assertEqual(prompts[1]["session"], prompts[2]["session"])
-        self.assertEqual(prompts[2]["text"], '{"role": "user", "content": "continue"}')
+        self.assertEqual(prompts[2]["text"], 'continue')
         self.assertEqual(self.deletes().count(prompts[0]["session"]), 1)
 
     # H3 mid-delta death + M2 empty resume-fail session deleted.
@@ -1038,7 +1038,7 @@ class ReviewBugRegressionTests(unittest.TestCase):
                        "opencode/deepseek-v4.1-flash-free"),
                       [(r["session"], r["configId"], r["value"])
                        for r in sets])
-        self.assertEqual(self.prompts()[-1]["text"], '{"role": "user", "content": "c"}')
+        self.assertEqual(self.prompts()[-1]["text"], 'c')
 
     def test_candidate_resume_force_configures(self):
         self.call([{"role": "user", "content": "before compress"}])
@@ -1150,7 +1150,7 @@ class ReviewBugRegressionTests(unittest.TestCase):
                          "content": r1.choices[0].message.content},
                         {"role": "user", "content": "main next"}])
         self.assertEqual(self.prompts()[-1]["session"], main_sid)
-        self.assertEqual(self.prompts()[-1]["text"], '{"role": "user", "content": "main next"}')
+        self.assertEqual(self.prompts()[-1]["text"], 'main next')
 
     # M5: reap skips claimed entries; just-resumed/seeded survive
     # their insertion reap even over capacity.
@@ -1190,7 +1190,7 @@ class ReviewBugRegressionTests(unittest.TestCase):
                             {"role": "user", "content": "c"}])
             self.assertEqual(len(acp._POOL), acp._POOL_MAX)
             self.assertEqual(self.prompts()[-1]["session"], main_sid)
-            self.assertEqual(self.prompts()[-1]["text"], '{"role": "user", "content": "c"}')
+            self.assertEqual(self.prompts()[-1]["text"], 'c')
         finally:
             self._drop_fakes()
 

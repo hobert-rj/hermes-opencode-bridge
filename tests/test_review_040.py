@@ -61,9 +61,9 @@ class ConstantsProfileTests(unittest.TestCase):
     def test_process_base_url_and_version(self):
         self.assertEqual(constants.BASE_URL, "process://opencode-bridge")
         self.assertEqual(constants.LEGACY_BASE_URL, "acp://opencode-bridge")
-        self.assertEqual(constants.VERSION, "0.5.3")
+        self.assertEqual(constants.VERSION, "0.5.4")
         self.assertFalse(hasattr(constants, "COMPANION_MODE"))
-        self.assertIn("version: 0.5.3",
+        self.assertIn("version: 0.5.4",
                       (ROOT / "plugin.yaml").read_text())
 
     def test_resolve_mode_empty_and_boolean_spellings(self):
@@ -647,6 +647,30 @@ class ClientReviewTests(unittest.TestCase):
         self.assertIn("TOOL PROTOCOL CHANGED",
                       self.prompts()[-1]["text"])
         self.assertEqual(self.state()["mode"], "companion")
+
+    def test_legacy_json_format_reteaches_once_then_plain(self):
+        m1 = [{"role": "user", "content": "hi"}]
+        self.call(m1)
+        workspace = Path(self.pooled().conn.workspace)
+        state_path = workspace / "bridge-session.json"
+        state = json.loads(state_path.read_text())
+        state["promptFormat"] = "labels2"  # unknown/future: legacy
+        state_path.write_text(json.dumps(state))
+        self.pooled().conn.close(delete_session=False,
+                                 remove_workspace=False)
+        acp._POOL.clear()
+        m2 = m1 + [{"role": "assistant", "content": "FAKE_ACP_OK"},
+                   {"role": "user", "content": "report"}]
+        self.call(m2)
+        prompt = self.prompts()[-1]["text"]
+        self.assertIn("TRANSCRIPT FORMAT CHANGED", prompt)
+        self.assertNotIn("TOOL PROTOCOL CHANGED", prompt)
+        self.assertTrue(prompt.endswith("report"))
+        self.assertEqual(self.state()["promptFormat"], "labels")
+        m3 = m2 + [{"role": "assistant", "content": "FAKE_ACP_OK"},
+                   {"role": "user", "content": "again"}]
+        self.call(m3)
+        self.assertEqual(self.prompts()[-1]["text"], "again")
 
     def test_done_parked_does_not_pin_pool_entry(self):
         self.call([{"role": "user", "content": "hi"}])

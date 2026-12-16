@@ -167,21 +167,23 @@ class ProtocolTests(unittest.TestCase):
         ])
         self.assertIn("history-id", prompt)
         self.assertIn("real result", prompt)
-        self.assertIn("tool_calls", prompt)
+        self.assertIn("[ASSISTANT TOOL CALLS]", prompt)
+        self.assertIn("[TOOL RESULT id=history-id]", prompt)
 
     def test_seed_carries_protocol_once(self):
         prompt = acp.render_prompt([{"role": "user", "content": "c"}], TOOLS)
         self.assertEqual(prompt.count("REMOTE TOOL PROTOCOL"), 1)
-        self.assertIn('{"role": "user", "content": "c"}', prompt)
+        self.assertIn('[USER]\nc', prompt)
+        self.assertIn('already happened', prompt)
 
     def test_delta_tool_turn_is_result_only(self):
         delta = acp.render_delta([{"role": "tool", "tool_call_id": "mem_workspace_1",
                                    "content": '{"success": true}'}])
-        self.assertEqual(delta, json.dumps({"role": "tool", "content": '{"success": true}', "tool_call_id": "mem_workspace_1"}))
+        self.assertEqual(delta, '[TOOL RESULT id=mem_workspace_1]\n{"success": true}')
 
     def test_delta_user_turn_is_message_only(self):
         self.assertEqual(acp.render_delta([{"role": "user", "content": "c"}]),
-                         '{"role": "user", "content": "c"}')
+                         'c')
 
     def test_image_attachments_render_digest_placeholder(self):
         rendered = acp.render_content(

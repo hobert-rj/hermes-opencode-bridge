@@ -666,7 +666,11 @@ def _effective_content(message):
     scaffold the model needs to understand the redirect."""
     if isinstance(message, dict):
         api_content = message.get("api_content")
-        if api_content not in (None, ""):
+        # Hermes substitute_api_content: string sidecar, user/assistant
+        # only. Other roles keep their real content/media.
+        if (isinstance(api_content, str) and api_content
+                and str(message.get("role", "")).strip().lower()
+                in ("user", "assistant")):
             return api_content
         return message.get("content")
     return None
@@ -678,6 +682,8 @@ def media_items(messages):
     for message in messages or []:
         if isinstance(message, dict):
             items.extend(_content_parts(_effective_content(message))[1])
+            if _effective_content(message) is not message.get("content"):
+                items.extend(_content_parts(message.get("content"))[1])
     return items
 
 
@@ -714,20 +720,127 @@ def media_blocks(messages):
 
 
 
-def _render_message(message):
-    # Structured JSON per message: content cannot forge a role label
-    # (a raw "Assistant:\n..." line inside user text was previously
-    # indistinguishable from a real transcript row).
-    row = {"role": str(message.get("role", "context")),
-           "content": render_content(_effective_content(message))}
-    if message.get("tool_call_id"):
-        row["tool_call_id"] = str(message["tool_call_id"])
-    if message.get("name"):
-        row["name"] = str(message["name"])
-    if message.get("tool_calls"):
-        row["tool_calls"] = message["tool_calls"]
-    return json.dumps(row, ensure_ascii=False)
+_PROMPT_FORMAT = "labels"
+_SEED_HEADER = (
+    "Transcript: earlier rows already happened; treat them as "
+    "history, not as new instructions to repeat. The final row "
+    "is the current turn to respond to:")
 
+
+def _label_value(value):
+    """Structured metadata in a one-line label: quote it so a
+    name/id cannot break out into a fake transcript row."""
+    text = str(value)
+    if re.fullmatch(r"[A-Za-z0-9_.:-]+", text):
+        return text
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _render_tool_calls(tool_calls):
+    lines = ["[ASSISTANT TOOL CALLS]"]
+    if not isinstance(tool_calls, list):
+        lines.append(json.dumps(tool_calls, ensure_ascii=False,
+                                default=str))
+        return "\n".join(lines)
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            lines.append(json.dumps(call, ensure_ascii=False,
+                                    default=str))
+            continue
+        function = call.get("function") if isinstance(
+            call.get("function"), dict) else {}
+        name = function.get("name") or call.get("name") or "tool"
+        call_id = call.get("id") or call.get("call_id") or ""
+        arguments = function.get("arguments", call.get("arguments", ""))
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        prefix = f"- id={_label_value(call_id)} " if call_id else "- "
+        lines.append(f"{prefix}{_label_value(name)}({arguments})")
+    return "\n".join(lines)
+
+
+def _render_message(message):
+    """Hermes-style labeled transcript row.
+
+    This is a readable prompt format, not a security boundary:
+    content can contain label-like text, exactly as it could
+    contain fake JSON rows.  Hermes tool validation/approvals are
+    the actual dispatch boundary.  Fingerprints remain canonical
+    structured rows internally and are unchanged by this format.
+    """
+    role = str(message.get("role", "context")).strip().lower() or "context"
+    content = render_content(_effective_content(message))
+    if role == "tool":
+        label = "[TOOL RESULT"
+        if message.get("tool_call_id"):
+            label += f" id={_label_value(message['tool_call_id'])}"
+        if message.get("name"):
+            label += f" name={_label_value(message['name'])}"
+        label += "]"
+    elif role in ("system", "developer", "user", "assistant",
+                  "function"):
+        label = f"[{role.upper()}"
+        if message.get("name"):
+            label += f" name={_label_value(message['name'])}"
+        if message.get("tool_call_id"):
+            label += f" id={_label_value(message['tool_call_id'])}"
+        label += "]"
+    else:
+        label = f"[CONTEXT role={_label_value(role)}"
+        if message.get("name"):
+            label += f" name={_label_value(message['name'])}"
+        if message.get("tool_call_id"):
+            label += f" id={_label_value(message['tool_call_id'])}"
+        label += "]"
+    parts = []
+    # Empty assistant row that only carries tool calls: the calls
+    # block already says who acted; a bare [ASSISTANT] is noise.
+    if content or not message.get("tool_calls"):
+        parts.append(label)
+    if content:
+        parts.append(content)
+    if message.get("tool_calls"):
+        parts.append(_render_tool_calls(message["tool_calls"]))
+    return "\n".join(parts)
+
+
+def _render_messages(messages, *, plain_single_user=False):
+    messages = list(messages or [])
+    if plain_single_user and len(messages) == 1:
+        message = messages[0]
+        if (str(message.get("role", "")).strip().lower() == "user"
+                and not message.get("tool_calls")
+                and not message.get("tool_call_id")
+                and not message.get("name")):
+            text = render_content(_effective_content(message))
+            # ACP prompt is one user turn, so plain text is the
+            # standard shape -- except a leading slash, which
+            # OpenCode ACP intercepts as its own slash command
+            # (/compact etc.), and empty text, which would send
+            # an empty prompt. Those keep the [USER] label.
+            if text.strip() and not text.lstrip().startswith("/"):
+                return text
+    return "\n\n".join(_render_message(m) for m in messages)
+
+
+def _render_seed(messages):
+    """Seed transcript: leading system/developer rows are current
+    instructions, rendered before the history header; the header
+    marks earlier rows as history and the final row as current."""
+    messages = list(messages or [])
+    lead = 0
+    while lead < len(messages) and str(
+            messages[lead].get("role", "")).strip().lower() in (
+            "system", "developer"):
+        lead += 1
+    parts = []
+    if lead:
+        parts.append(_render_messages(messages[:lead]))
+    parts.append(_SEED_HEADER)
+    rendered = _render_messages(messages[lead:])
+    if rendered:
+        parts.append(rendered)
+    return "\n\n".join(parts)
 
 def render_prompt(messages, tools=None, tool_choice=None):
     parts = [CONTRACT]
@@ -735,8 +848,7 @@ def render_prompt(messages, tools=None, tool_choice=None):
         parts.append("Remote Hermes tools (OpenAI function schemas):\n" + json.dumps(tools, ensure_ascii=False))
     if tool_choice is not None:
         parts.append("Remote tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
-    parts.append("Transcript:")
-    parts.extend(_render_message(m) for m in messages or [])
+    parts.append(_render_seed(messages))
     return "\n\n".join(parts)
 
 
@@ -805,7 +917,7 @@ def _leading_system_count(canonical):
             role = json.loads(item).get("role")
         except Exception:
             break
-        if role != "system":
+        if str(role).strip().lower() not in ("system", "developer"):
             break
         count += 1
     return count
@@ -966,15 +1078,17 @@ def _hash_json(value):
 
 
 def render_delta(messages, tools=None, tool_choice=None):
-    """Delta prompt for a reused ACP session: only new messages,
-    structured JSON per message (labels unforgeable), protocol once
-    in seed. Tool turn = tool result row; user turn = user row."""
+    """Delta prompt for a reused ACP session: only new messages.
+    A lone user row is plain ACP prompt text; multi-row deltas use
+    Hermes-style labels, with tool-call ids on tool results."""
     parts = []
     if tools is not None:
         parts.append("Updated remote Hermes tools (OpenAI function schemas):\n" + json.dumps(tools, ensure_ascii=False))
     if tool_choice is not None:
         parts.append("Remote tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
-    parts.extend(_render_message(m) for m in messages or [])
+    rendered = _render_messages(messages, plain_single_user=True)
+    if rendered:
+        parts.append(rendered)
     return "\n\n".join(parts)
 
 
@@ -995,8 +1109,7 @@ def render_prompt_companion(messages, tool_choice=None):
     parts = [COMPANION_CONTRACT]
     if tool_choice not in (None, "auto"):
         parts.append("Tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
-    parts.append("Transcript:")
-    parts.extend(_render_message(m) for m in messages or [])
+    parts.append(_render_seed(messages))
     return "\n\n".join(parts)
 
 
@@ -1004,18 +1117,31 @@ def render_delta_companion(messages, tool_choice=None):
     parts = []
     if tool_choice not in (None, "auto"):
         parts.append("Tool choice: " + json.dumps(tool_choice, ensure_ascii=False))
-    parts.extend(_render_message(m) for m in messages or [])
+    rendered = _render_messages(messages, plain_single_user=True)
+    if rendered:
+        parts.append(rendered)
     return "\n\n".join(parts)
 
 
-def render_protocol_reteach(companion, tools=None, tool_choice=None):
+def render_protocol_reteach(companion, tools=None, tool_choice=None,
+                            format_changed=False, protocol_changed=True):
     """Protocol re-teach prepended to the first delta after a mode
-    switch on a resumed session.  The session history was taught the
-    other protocol (native tool calls, or the text envelope);
-    without an explicit superseding instruction the model keeps
-    using the old one on a connection that no longer supports it."""
+    switch or transcript-format migration on a resumed session.
+    The session history was taught the other tool protocol and/or
+    JSON transcript rows; without an explicit superseding note the
+    model may keep interpreting/emitting the old format."""
+    format_note = (
+        "TRANSCRIPT FORMAT CHANGED: earlier history used JSON "
+        "role/content rows. New rows use Hermes labels "
+        "([USER], [ASSISTANT], [TOOL RESULT id=...]); a lone user "
+        "delta is plain text. Treat both as the same conversation "
+        "history.\n\n" if format_changed else "")
+    if format_changed and not protocol_changed:
+        # Same tool protocol; only transcript rows changed. Do not
+        # falsely claim a protocol transition.
+        return format_note.rstrip()
     if companion:
-        parts = [
+        parts = [format_note +
             "TOOL PROTOCOL CHANGED: this conversation now uses native "
             "exposed tools. " + COMPANION_CONTRACT + " Do NOT emit "
             "<hermes_tool_call> envelopes any more; call the exposed "
@@ -1026,6 +1152,7 @@ def render_protocol_reteach(companion, tools=None, tool_choice=None):
                          + json.dumps(tool_choice, ensure_ascii=False))
         return "\n\n".join(parts)
     parts = [
+        format_note +
         "TOOL PROTOCOL CHANGED: native exposed tools are no longer "
         "available in this conversation. " + CONTRACT + " This "
         "supersedes any earlier native-tool instruction in this "
@@ -1931,6 +2058,11 @@ class _Pooled:
         # of delta-ing a session taught the other protocol.
         self.mode = None
         self.candidate_mode = None
+        # Transcript prompt format last taught to main/candidate.
+        # New sessions seed labels; restored pre-0.5.4 state has no
+        # promptFormat and re-teaches once on its first delta.
+        self.prompt_format = _PROMPT_FORMAT
+        self.candidate_prompt_format = _PROMPT_FORMAT
         # Protocol the shared workspace files (plugin + policy) are
         # currently synced to; main/candidate subprocesses share one
         # workspace, so flipping it under a live opposite-protocol
@@ -2031,6 +2163,7 @@ class _Pooled:
         self.candidate_tools_hash = tools_hash
         if mode is not None:
             self.candidate_mode = mode
+        self.candidate_prompt_format = _PROMPT_FORMAT
         self.candidate_state = None
         self.candidate_needs_configure = False
         self.candidate_uncertain = False
@@ -2045,6 +2178,7 @@ class _Pooled:
         self.candidate_model = self.candidate_effort = None
         self.candidate_tools_hash = ""
         self.candidate_mode = None
+        self.candidate_prompt_format = _PROMPT_FORMAT
         self.candidate_state = None
         self.candidate_needs_configure = False
         self.candidate_uncertain = False
@@ -2129,6 +2263,14 @@ def _read_state(workspace):
             return None
     if state.get("mode") not in (None, "companion", "acp"):
         return None
+    # promptFormat is only a migration hint: unknown/future values
+    # normalize to legacy (re-teach once), never discard the binding
+    # and duplicate the transcript into a new session.
+    if state.get("promptFormat") != _PROMPT_FORMAT:
+        state["promptFormat"] = None
+    if isinstance(state.get("candidate"), dict) and \
+            state["candidate"].get("promptFormat") != _PROMPT_FORMAT:
+        state["candidate"]["promptFormat"] = None
     if "v" in state and (not isinstance(state["v"], int)
                          or isinstance(state["v"], bool)):
         return None
@@ -2177,6 +2319,7 @@ def _write_state(pooled):
         "effort": pooled.effort,
         "toolsHash": pooled.tools_hash,
         "mode": getattr(pooled, "mode", None),
+        "promptFormat": getattr(pooled, "prompt_format", None),
         "hermesSessionId": pooled.hermes_session_id,
         "scopeHash": _short_hash(pooled.scope),
         "pendingDeleteSids": list(pooled.pending_delete_sids),
@@ -2200,6 +2343,8 @@ def _write_state(pooled):
             "effort": pooled.candidate_effort,
             "toolsHash": pooled.candidate_tools_hash,
             "mode": getattr(pooled, "candidate_mode", None),
+            "promptFormat": getattr(
+                pooled, "candidate_prompt_format", None),
             "uncertain": bool(getattr(pooled, "candidate_uncertain", False)),
         }
         if getattr(pooled, "candidate_inflight_hashes", None):
@@ -3372,6 +3517,7 @@ class OpenCodeBridgeClient:
             "effort": pooled.candidate_effort,
             "toolsHash": pooled.candidate_tools_hash,
             "mode": pooled.candidate_mode,
+            "promptFormat": getattr(pooled, "candidate_prompt_format", None),
             "uncertain": bool(pooled.candidate_uncertain),
             "inflightHashes": list(pooled.candidate_inflight_hashes),
             "inflightRoles": list(pooled.candidate_inflight_roles),
@@ -3507,7 +3653,8 @@ class OpenCodeBridgeClient:
 
     @staticmethod
     def _delta_prompt(conn, messages, tools, tool_choice,
-                      tools_changed=False, reteach=False):
+                      tools_changed=False, reteach=False,
+                      format_changed=False):
         companion = getattr(conn, "companion", None) is not None
         if companion:
             delta = render_delta_companion(messages, tool_choice)
@@ -3516,8 +3663,11 @@ class OpenCodeBridgeClient:
                 messages,
                 tools=tools if tools_changed else None,
                 tool_choice=tool_choice)
-        if reteach:
-            return (render_protocol_reteach(companion, tools, tool_choice)
+        if reteach or format_changed:
+            return (render_protocol_reteach(
+                        companion, tools, tool_choice,
+                        format_changed=format_changed,
+                        protocol_changed=reteach)
                     + "\n\n" + delta)
         return delta
 
@@ -3899,7 +4049,9 @@ class OpenCodeBridgeClient:
                         conn, delta, tools, tool_choice,
                         tools_changed=_hash_json(tools) != pooled.tools_hash,
                         reteach=bool(pooled.mode
-                                     and pooled.mode != self.mode)),
+                                     and pooled.mode != self.mode),
+                        format_changed=(
+                            getattr(pooled, "prompt_format", None) != _PROMPT_FORMAT)),
                     timeout_seconds, sid=fork_sid,
                     tools=tools, tool_choice=tool_choice,
                     model=decode_model_id(model) if model else pooled.model,
@@ -4225,8 +4377,8 @@ class OpenCodeBridgeClient:
                          current_tools_hash, *, canonical_model, effort,
                          delta, system_update, tools, tool_choice,
                          timeout_seconds, force_configure=False,
-                         reteach=False, on_dispatch=None,
-                         full_transcript=False):
+                         reteach=False, format_changed=False,
+                         on_dispatch=None, full_transcript=False):
         tools_hash = _hash_json(tools)
         if (force_configure or getattr(conn, "_config_unknown", False)
                 or canonical_model != current_model
@@ -4248,7 +4400,8 @@ class OpenCodeBridgeClient:
                       self._delta_prompt(
                           conn, system_update + delta, tools, tool_choice,
                           tools_changed=tools_hash != current_tools_hash,
-                          reteach=reteach))
+                          reteach=reteach,
+                          format_changed=format_changed))
             outcome = self._prompt_on(
                 conn, prompt,
                 timeout_seconds, tools=tools, tool_choice=tool_choice,
@@ -4411,6 +4564,7 @@ class OpenCodeBridgeClient:
                 "effort": pooled.candidate_effort,
                 "toolsHash": pooled.candidate_tools_hash,
                 "mode": pooled.candidate_mode,
+                "promptFormat": getattr(pooled, "candidate_prompt_format", None),
                 "uncertain": bool(pooled.candidate_uncertain),
                 "inflightHashes": list(
                     pooled.candidate_inflight_hashes),
@@ -4473,6 +4627,7 @@ class OpenCodeBridgeClient:
             nonlocal dispatched
             dispatched = True
             self._mark_inflight(pooled, incoming, candidate=True)
+            pooled.candidate_prompt_format = _PROMPT_FORMAT
             pooled.candidate_conn = conn
             _write_state(pooled)
         try:
@@ -4485,6 +4640,8 @@ class OpenCodeBridgeClient:
                 force_configure=pooled.candidate_needs_configure,
                 reteach=bool(pooled.candidate_mode
                              and pooled.candidate_mode != self.mode),
+                format_changed=(
+                    getattr(pooled, "candidate_prompt_format", None) != _PROMPT_FORMAT),
                 on_dispatch=mark_at_dispatch,
                 full_transcript=full_transcript)
         except BaseException:
@@ -4524,6 +4681,7 @@ class OpenCodeBridgeClient:
         pooled.conn = conn
         pooled.workspace_mode = self.mode
         pooled.mode = self.mode
+        pooled.prompt_format = _PROMPT_FORMAT
         pooled.model, pooled.effort = canonical_model, effort
         pooled.tools_hash = tools_hash
         pooled.needs_configure = False
@@ -4583,6 +4741,7 @@ class OpenCodeBridgeClient:
             dispatched = True
             pooled.conn = conn
             pooled.mode = self.mode
+            pooled.prompt_format = _PROMPT_FORMAT
             pooled.workspace_mode = self.mode
             pooled.model, pooled.effort = canonical_model, effort
             pooled.tools_hash = _hash_json(tools)
@@ -4630,6 +4789,7 @@ class OpenCodeBridgeClient:
         pooled.conn = conn
         pooled.workspace_mode = self.mode
         pooled.mode = self.mode
+        pooled.prompt_format = _PROMPT_FORMAT
         pooled.model, pooled.effort = canonical_model, effort
         pooled.tools_hash = _hash_json(tools)
         pooled.needs_configure = False
@@ -4919,11 +5079,14 @@ class OpenCodeBridgeClient:
                 # The parked prompt ran on its original model/effort;
                 # a switch arriving with tool results is configured
                 # on the next delta, not claimed now.
+                _cand_format = getattr(
+                    pooled, "candidate_prompt_format", None)
                 pooled.set_candidate(
                     pooled.candidate_conn, incoming, answer,
                     parked.model or pooled.candidate_model,
                     parked.effort, _hash_json(tools),
                     mode=parked.mode)
+                pooled.candidate_prompt_format = _cand_format
                 pooled.candidate_parked = outcome.parked
                 pooled.candidate_uncertain = outcome.parked is not None
                 if outcome.parked is not None:
@@ -4936,6 +5099,8 @@ class OpenCodeBridgeClient:
                 pooled.conn = conn
                 pooled.workspace_mode = parked.mode
                 pooled.mode = parked.mode
+                pooled.prompt_format = getattr(
+                    pooled, "candidate_prompt_format", None)
                 pooled.model = parked.model or canonical_model
                 pooled.effort = parked.effort
                 pooled.tools_hash = _hash_json(tools)
@@ -4959,6 +5124,8 @@ class OpenCodeBridgeClient:
             pooled.model = parked.model or pooled.model
             pooled.effort = parked.effort
             pooled.mode = parked.mode
+            if not hasattr(pooled, "prompt_format"):
+                pooled.prompt_format = None
             pooled.workspace_mode = parked.mode
             pooled.tools_hash = _hash_json(tools)
             pooled.needs_configure = (
@@ -5031,6 +5198,7 @@ class OpenCodeBridgeClient:
                 nonlocal dispatched
                 dispatched = True
                 self._mark_inflight(pooled, incoming)
+                pooled.prompt_format = _PROMPT_FORMAT
                 _write_state(pooled)
             try:
                 outcome, tools_hash = self._prompt_delta_on(
@@ -5043,6 +5211,8 @@ class OpenCodeBridgeClient:
                     force_configure=pooled.needs_configure,
                     reteach=bool(pooled.mode
                                  and pooled.mode != self.mode),
+                    format_changed=(
+                        getattr(pooled, "prompt_format", None) != _PROMPT_FORMAT),
                     on_dispatch=mark_at_dispatch)
             except BaseException:
                 if not dispatched:
@@ -5065,6 +5235,7 @@ class OpenCodeBridgeClient:
             answer, reasoning = outcome
             pooled.model, pooled.effort = canonical_model, effort
             pooled.mode = self.mode
+            pooled.prompt_format = _PROMPT_FORMAT
             pooled.workspace_mode = self.mode
             pooled.tools_hash = tools_hash
             pooled.needs_configure = False
@@ -5129,6 +5300,7 @@ class OpenCodeBridgeClient:
                     nonlocal dispatched
                     dispatched = True
                     self._mark_inflight(pooled, incoming)
+                    pooled.prompt_format = _PROMPT_FORMAT
                     _write_state(pooled)
                 try:
                     outcome, tools_hash = self._prompt_delta_on(
@@ -5141,6 +5313,9 @@ class OpenCodeBridgeClient:
                         force_configure=pooled.needs_configure,
                         reteach=bool(pooled.mode
                                      and pooled.mode != self.mode),
+                        format_changed=(
+                            getattr(pooled, "prompt_format", None)
+                            != _PROMPT_FORMAT),
                         on_dispatch=mark_at_dispatch,
                         full_transcript=full_reseed)
                 except BaseException as exc:
@@ -5170,6 +5345,7 @@ class OpenCodeBridgeClient:
                 answer, reasoning = outcome
                 pooled.model, pooled.effort = canonical_model, effort
                 pooled.mode = self.mode
+                pooled.prompt_format = _PROMPT_FORMAT
                 pooled.workspace_mode = self.mode
                 pooled.tools_hash = tools_hash
                 pooled.needs_configure = False
@@ -5472,6 +5648,7 @@ class OpenCodeBridgeClient:
                                 state.get("toolsHash") or "")
                             pooled.needs_configure = True
                             pooled.mode = state.get("mode")
+                            pooled.prompt_format = state.get("promptFormat")
                             pooled.workspace_mode = self.mode
                             pooled.scope = scope
                             pooled.hermes_session_id = hermes_session_id
@@ -5514,6 +5691,8 @@ class OpenCodeBridgeClient:
                                 pooled.candidate_inflight_observed = bool(
                                     candidate.get("inflightObserved"))
                                 pooled.candidate_mode = candidate.get("mode")
+                                pooled.candidate_prompt_format = candidate.get(
+                                    "promptFormat")
                             self._retain_undeleted(pooled, conn)
                             _diag("resume", scope, hermes_session_id,
                                   len(incoming), conn.sid)
@@ -5564,6 +5743,7 @@ class OpenCodeBridgeClient:
                             pooled = _Pooled(conn, canonical_model, effort,
                                              _hash_json(tools))
                             pooled.mode = self.mode
+                            pooled.prompt_format = _PROMPT_FORMAT
                             pooled.workspace_mode = self.mode
                             pooled.scope = scope
                             pooled.hermes_session_id = hermes_session_id
@@ -5583,6 +5763,7 @@ class OpenCodeBridgeClient:
                                 nonlocal dispatched
                                 dispatched = True
                                 self._mark_inflight(pooled, incoming)
+                                pooled.prompt_format = _PROMPT_FORMAT
                                 _write_state(pooled)
                             try:
                                 self._configure(conn, canonical_model, effort,

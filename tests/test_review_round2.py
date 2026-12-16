@@ -43,9 +43,9 @@ class ReviewRound2Tests(unittest.TestCase):
     def test_empty_delta_explicit(self):
         self.assertEqual(
             acp.render_delta([{"role": "tool", "tool_call_id": "x", "content": ""}]),
-            '{"role": "tool", "content": "", "tool_call_id": "x"}')
+            '[TOOL RESULT id=x]')
         self.assertEqual(acp.render_delta([{"role": "user", "content": ""}]),
-                         '{"role": "user", "content": ""}')
+                         '[USER]')
 
     def test_binding_scope_collisions(self):
         self.assertNotEqual(acp._binding_scope("session:foo", ""),

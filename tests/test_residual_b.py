@@ -145,7 +145,7 @@ class ResidualBTests(unittest.TestCase):
         # Retry with a healthy CLI resumes the same session, delta only.
         self.call(m2)
         self.assertEqual(self.prompts()[-1]["session"], main_sid)
-        self.assertEqual(self.prompts()[-1]["text"], '{"role": "user", "content": "next"}')
+        self.assertEqual(self.prompts()[-1]["text"], 'next')
 
     def test_candidate_resume_transient_preserves_candidate(self):
         self.call([{"role": "user", "content": "before"}])
@@ -163,7 +163,7 @@ class ResidualBTests(unittest.TestCase):
         self.assertNotIn(cand_sid, self.deletes())
         self.call(extended)
         self.assertEqual(self.prompts()[-1]["session"], cand_sid)
-        self.assertEqual(self.prompts()[-1]["text"], '{"role": "user", "content": "continue"}')
+        self.assertEqual(self.prompts()[-1]["text"], 'continue')
 
     # 3. State write: fsync + visible failure (return + log).
     def test_write_state_fsync_and_failure_visible(self):
@@ -332,7 +332,7 @@ class ResidualBTests(unittest.TestCase):
             {"role": "assistant", "content": rc.choices[0].message.content},
             {"role": "user", "content": "continue"}])
         self.assertEqual(self.prompts()[-1]["session"], cand_sid)
-        self.assertEqual(self.prompts()[-1]["text"], '{"role": "user", "content": "continue"}')
+        self.assertEqual(self.prompts()[-1]["text"], 'continue')
 
 
     def test_delete_unsupported_not_confirmed_not_found_is(self):
