@@ -61,9 +61,9 @@ class ConstantsProfileTests(unittest.TestCase):
     def test_process_base_url_and_version(self):
         self.assertEqual(constants.BASE_URL, "process://opencode-bridge")
         self.assertEqual(constants.LEGACY_BASE_URL, "acp://opencode-bridge")
-        self.assertEqual(constants.VERSION, "0.4.3")
+        self.assertEqual(constants.VERSION, "0.5.0")
         self.assertFalse(hasattr(constants, "COMPANION_MODE"))
-        self.assertIn("version: 0.4.3",
+        self.assertIn("version: 0.5.0",
                       (ROOT / "plugin.yaml").read_text())
 
     def test_resolve_mode_empty_and_boolean_spellings(self):
@@ -486,10 +486,15 @@ class ClientReviewTests(unittest.TestCase):
             {"role": "tool", "tool_call_id": call.id,
              "content": [{"type": "image_url",
                           "image_url": {"url": "data:image/png;base64,x"}}]}]
-        with self.assertRaises(ValueError):
-            self.call(m2, scenario="normal")
+        # 0.5.0: image tool result delivers a digest placeholder to
+        # the parked executor (pixels cannot enter a running prompt;
+        # tool-result images route through aux vision) instead of
+        # raising and wedging the parked prompt.
+        result = self.call(m2, scenario="normal")
+        self.assertIn("[image attached: image/png sha256:",
+                      result.choices[0].message.content)
         self.assertIsNone(self.pooled().parked)
-        # A later text turn reseeds instead of wedging forever.
+        # A later text turn still works.
         result = self.call(
             [{"role": "user", "content": "fresh text turn"}],
             scenario="normal")

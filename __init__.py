@@ -7,7 +7,7 @@ import time
 from providers import register_provider
 from providers.base import OMIT_TEMPERATURE, ProviderProfile
 
-from .catalog_cache import model_context_windows
+from .catalog_cache import model_catalog, modality_supported
 from .constants import BASE_URL, LEGACY_BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WINDOW, DEFAULT_MODEL, DISPLAY_NAME, FALLBACK_MODELS, MODEL_REASONING_EFFORTS, PROVIDER, VERSION, is_free_model_id, normalize_model_id as _normalize, opencode_command
 
 
@@ -15,7 +15,7 @@ from .constants import BASE_URL, LEGACY_BASE_URL, WORKSPACE, FALLBACK_CONTEXT_WI
 # OpenCode CLI at runtime. setup_reasoning_efforts must be cache-only
 # (Hermes calls it on picker/request paths), so it reads this cache and
 # falls back to the constants snapshot before the first live probe.
-_LIVE = {"models": None, "efforts": {}, "labels": {}, "contexts": {}, "at": 0.0, "command": None}
+_LIVE = {"models": None, "efforts": {}, "labels": {}, "contexts": {}, "modalities": {}, "at": 0.0, "command": None}
 _LIVE_TTL = 600.0
 _REFRESH_LOCK = threading.Lock()
 
@@ -69,18 +69,28 @@ class OpenCodeBridgeProfile(ProviderProfile):
             client.close()
         if not models:
             _LIVE.update(models=[], efforts={}, labels={}, contexts={},
-                         at=time.monotonic(), command=opencode_command())
+                         modalities={}, at=time.monotonic(),
+                         command=opencode_command())
         if models:
             from .constants import decode_model_id
-            windows = model_context_windows(opencode_command(), str(WORKSPACE), timeout=timeout)
+            # Context windows AND input/output modalities sync from
+            # the same live catalog records (free/paid variants
+            # differ per model; nothing hardcoded).
+            windows, all_modalities = model_catalog(
+                opencode_command(), str(WORKSPACE), timeout=timeout)
             contexts = {m: windows[decode_model_id(m)] for m in models
                         if decode_model_id(m) in windows}
+            modalities = {m: all_modalities[decode_model_id(m)]
+                          for m in models
+                          if decode_model_id(m) in all_modalities}
             _LIVE.update(models=models, efforts=efforts, labels=labels,
-                         contexts=contexts, at=time.monotonic(), command=opencode_command())
+                         contexts=contexts, modalities=modalities,
+                         at=time.monotonic(), command=opencode_command())
             # Keep Hermes' capability catalog truthful: context window
             # from OpenCode's server API / catalog cache (free/paid
             # variants differ), conservative fallback only when unknown;
-            # reasoning only where effort variants exist; text-only.
+            # reasoning only where effort variants exist; vision
+            # only where the live catalog declares image input.
             for model in models:
                 # Unprobed models (probe cap) are absent from efforts:
                 # keep fallback/previous declaration instead of
@@ -89,13 +99,29 @@ class OpenCodeBridgeProfile(ProviderProfile):
                 declared = (efforts[model] if model in efforts
                             else MODEL_REASONING_EFFORTS.get(model)
                             or tuple(previous.get("reasoning_efforts") or ()))
-                self.model_capabilities[model] = {
+                capabilities = {
                     "context_window": contexts.get(model) or previous.get("context_window") or FALLBACK_CONTEXT_WINDOW,
                     "supports_tools": True,
-                    "supports_vision": False,
                     "supports_reasoning": bool(declared),
                     "reasoning_efforts": list(declared),
                 }
+                # Per-model vision truthfully from live modalities.
+                # Unknown (model absent from catalog records) OMITS
+                # the key: declaring False would actively strip
+                # image routing in Hermes' catalog merge, while
+                # omitting leaves its unknown-handling in charge.
+                # A stale previous declaration is dropped the same
+                # way when the catalog stops declaring the model.
+                declared_input = (modalities.get(model) or {}).get("input")
+                vision = modality_supported(declared_input, "image")
+                if vision is not None:
+                    capabilities["supports_vision"] = vision
+                if modalities.get(model):
+                    capabilities["input_modalities"] = list(
+                        modalities[model].get("input") or [])
+                    capabilities["output_modalities"] = list(
+                        modalities[model].get("output") or [])
+                self.model_capabilities[model] = capabilities
         return models
 
     def fetch_models(self, *, api_key=None, base_url=None, timeout=15.0):
@@ -122,12 +148,28 @@ class OpenCodeBridgeProfile(ProviderProfile):
                     else "via OpenCode CLI; billed to your OpenCode/provider account")
             if efforts:
                 note += "; thinking: " + "/".join(efforts)
+            row_capabilities = {"reasoning": bool(efforts),
+                                "reasoning_efforts": list(efforts)}
+            model_modalities = _LIVE["modalities"].get(model) or {}
+            vision = modality_supported(
+                model_modalities.get("input"), "image")
+            if vision is not None:
+                row_capabilities["vision"] = vision
+                row_capabilities["supports_vision"] = vision
+            if model_modalities:
+                row_capabilities["input_modalities"] = list(
+                    model_modalities.get("input") or [])
+                row_capabilities["output_modalities"] = list(
+                    model_modalities.get("output") or [])
+                extra = [m for m in model_modalities.get("input") or []
+                         if m != "text"]
+                if extra:
+                    note += "; input: " + "/".join(extra)
             rows.append({"id": model,
                          "label": _LIVE["labels"].get(model) or model,
                          "note": note,
                          "reasoning_efforts": list(efforts),
-                         "capabilities": {"reasoning": bool(efforts),
-                                          "reasoning_efforts": list(efforts)}})
+                         "capabilities": row_capabilities})
         return rows
 
     def setup_status(self, **kwargs):
@@ -178,10 +220,26 @@ class OpenCodeBridgeProfile(ProviderProfile):
                 extras["reasoning_effort"] = effort
         return {}, extras
 
+    def default_vision_model(self):
+        """Known image-capable FREE model from the live catalog, or
+        None. Never silently paid; unknown modalities never count
+        as vision-capable."""
+        models = _LIVE["models"] or []
+        candidates = [m for m in models if is_free_model_id(m)
+                      and modality_supported(
+                          (_LIVE["modalities"].get(m) or {}).get("input"),
+                          "image") is True]
+        if DEFAULT_MODEL in candidates:
+            return DEFAULT_MODEL
+        return candidates[0] if candidates else None
+
     def resolve_aux_model(self, *, vision=False):
-        """Live cheap model for auxiliary tasks; text-only, so no vision."""
+        """Live cheap model for auxiliary tasks. Vision aux uses a
+        known image-capable free model (live modalities); when none
+        is known it returns "" so Hermes' aggregator fallback stays
+        in charge instead of a blind text model 404ing."""
         if vision:
-            return ""
+            return self.default_vision_model() or ""
         models = _LIVE["models"] or FALLBACK_MODELS
         if DEFAULT_MODEL in models:
             return DEFAULT_MODEL
@@ -207,7 +265,7 @@ class OpenCodeBridgeProfile(ProviderProfile):
         return models or None, BASE_URL, BASE_URL
 
     def invalidate_catalog_cache(self):
-        _LIVE.update(models=None, efforts={}, labels={}, contexts={}, at=0.0, command=None)
+        _LIVE.update(models=None, efforts={}, labels={}, contexts={}, modalities={}, at=0.0, command=None)
 
     def external_auth_evidence(self):
         status = self.setup_status()
@@ -244,10 +302,11 @@ profile = OpenCodeBridgeProfile(
     signup_url="https://opencode.ai",
     fallback_models=FALLBACK_MODELS,
     default_aux_model=DEFAULT_MODEL,
+    # supports_vision omitted until live modalities sync: unknown
+    # must not be declared False (that strips Hermes image routing).
     model_capabilities={model: {
         "context_window": FALLBACK_CONTEXT_WINDOW,
         "supports_tools": True,
-        "supports_vision": False,
         # True only where OpenCode advertises effort variants; upstream said
         # False for all, which hid the thinking picker entirely.
         "supports_reasoning": bool(MODEL_REASONING_EFFORTS.get(model)),

@@ -183,9 +183,14 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(acp.render_delta([{"role": "user", "content": "c"}]),
                          '{"role": "user", "content": "c"}')
 
-    def test_image_attachments_fail_instead_of_disappearing(self):
-        with self.assertRaises(ValueError):
-            acp.render_content([{"type": "image_url", "image_url": {"url": "data:image/png;base64,TEST"}}])
+    def test_image_attachments_render_digest_placeholder(self):
+        rendered = acp.render_content(
+            [{"type": "text", "text": "look"},
+             {"type": "image_url",
+              "image_url": {"url": "data:image/png;base64,TEST"}}])
+        self.assertIn("look", rendered)
+        self.assertIn("[image attached: image/png sha256:", rendered)
+        self.assertNotIn("TEST", rendered)  # base64 never in text
 
     def test_plain_content_blocks_work(self):
         self.assertEqual(acp.render_content([{"type": "text", "text": "hello"}]), "hello")

@@ -461,7 +461,8 @@ class CompactCatalogTests(CompanionTests):
         self.assertEqual(wires, ["shell_exec", "read_file",
                                  "branch_search", "branch_describe",
                                  "branch_call"])
-        self.assertNotIn("Long prose", exposed[1]["description"])
+        self.assertEqual(exposed[1]["description"],
+                         "Read a file. Long prose here.")
         self.assertEqual(
             exposed[-1]["parameters"]["properties"]["name"]["enum"],
             ["delegate_task"])

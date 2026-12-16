@@ -63,7 +63,13 @@ def _short(value):
 
 
 def _slim_schema(schema, depth=0):
-    """Slim copy: structure/types/required/enum kept, prose cut."""
+    """Slim copy: structure/types/required/enum kept, examples and
+    other bulky annotation keys dropped. Descriptions stay FULL:
+    truncating them to a first sentence/60 chars removed exactly
+    the operating guidance that prevents misuse (live 2026-12-16:
+    shell_exec lost Hermes' background-server guidance and the
+    model backgrounded with `&` instead of background=true).
+    Names/descriptions remain meaningful; only redundancy is pruned."""
     if not isinstance(schema, dict) or depth > 6:
         return {"type": "object", "properties": {}} if depth == 0 else {}
     out = {}
@@ -74,7 +80,7 @@ def _slim_schema(schema, depth=0):
             out[key] = schema[key]
     desc = str(schema.get("description") or "").strip()
     if desc:
-        out["description"] = desc.split(". ")[0][:(100 if depth == 0 else 60)]
+        out["description"] = desc
     if isinstance(schema.get("properties"), dict):
         out["properties"] = {
             k: _slim_schema(v, depth + 1)
@@ -222,10 +228,12 @@ def exposed_tools(tools, tool_choice=None, catalog="compact"):
         exposed.append({
             "name": name,
             "wire_name": wire_name,
-            "description": (str(function.get("description") or "")
-                            .split(". ")[0][:120]
-                            if catalog == "compact"
-                            else str(function.get("description") or "")),
+            # Full meaningful description in both catalogs: core
+            # tools are the fundamental ones agents depend on, and
+            # first-sentence truncation proved harmful live (lost
+            # background/health-check guidance). Compactness comes
+            # from the branching manifest, not from cutting prose.
+            "description": str(function.get("description") or ""),
             "parameters": (_slim_schema(parameters)
                            if catalog == "compact" else parameters),
         })

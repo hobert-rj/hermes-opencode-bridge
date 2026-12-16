@@ -40,6 +40,8 @@ def config():
          "options": [{"value": "plan"}] + ([] if SCENARIO == "missing-build" else [{"value": "build"}])},
         {"id": "model", "category": "model", "currentValue": values["model"],
          "options": [{"value": MODEL}, {"value": "opencode/nemotron-3.5-super-vl-free"},
+                     ] + ([{"value": "opencode/nemotron-3.5-lightning-free"}]
+                          if SCENARIO == "media-gate" else []) + [
                      {"value": "openai/paid-test-only"}]},
     ] + ([] if SCENARIO == "no-effort" else [
         # Like OpenCode: effort variants belong to the model in force.
@@ -107,7 +109,12 @@ for line in sys.stdin:
     elif method == "session/prompt":
         log({"event": "prompt", "session": request["params"]["sessionId"],
              "chars": len(request["params"]["prompt"][0]["text"]),
-             "text": request["params"]["prompt"][0]["text"]})
+             "text": request["params"]["prompt"][0]["text"],
+             "blocks": [{"type": b.get("type"),
+                         "mimeType": b.get("mimeType") or (b.get("resource") or {}).get("mimeType"),
+                         "data_len": len(b.get("data") or (b.get("resource") or {}).get("blob") or ""),
+                         "uri": b.get("uri")}
+                        for b in request["params"]["prompt"][1:]]})
         if SCENARIO == "slow":
             time.sleep(30)
         if SCENARIO == "exit":

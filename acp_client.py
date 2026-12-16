@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import uuid
 
 from .constants import BASE_URL, resolve_catalog, resolve_mode, DEFAULT_MODEL, EFFORT_PROBE_BUDGET_SECONDS, FALLBACK_MODELS, MAX_EFFORT_PROBES, REASONING_EFFORTS, VERSION, WORKSPACE, decode_model_id, encode_model_id, opencode_command
+from .catalog_cache import model_modalities, modality_supported
 from .companion import PLUGIN_TS, CompanionServer, exposed_tools
 from .launcher import ProcessTree
 
@@ -68,7 +69,16 @@ def _write_if_differs(path, content):
             pass
         raise
     return True
-MAX_FRAME = 4 * 1024 * 1024
+# Frame cap must fit base64 media (a screenshot is ~1-3 MB raw,
+# ~4 MB base64) plus transcript text, in both directions (session
+# replay can return image data). Media itself is budgeted tighter
+# below; this is only the transport bound.
+MAX_FRAME = 32 * 1024 * 1024
+# Total base64 media chars per prompt segment. Seed/reseed keeps the
+# NEWEST attachments within budget (mirroring OpenCode's own
+# bound-media behavior); older ones stay as digest placeholders in
+# the transcript text and an explicit omitted note rides the prompt.
+MAX_MEDIA_B64_CHARS = 16 * 1024 * 1024
 # Bounded transport queues: a pooled connection sits idle between
 # Hermes turns while its subprocess may keep emitting notifications.
 # Idle notifications are dropped (never queued stale into the next
@@ -77,7 +87,7 @@ MAX_FRAME = 4 * 1024 * 1024
 # bound. Sends go through a writer thread so a full stdin pipe can
 # never block a Hermes thread past its deadline/cancellation.
 _INBOX_MAX_ITEMS = 1024
-_INBOX_MAX_BYTES = 8 * 1024 * 1024
+_INBOX_MAX_BYTES = 32 * 1024 * 1024
 _SEND_QUEUE_MAX = 8
 # Pending-delete flush budget per call: confirmed deletes clear,
 # everything else stays pending (rotated) for a later flush.
@@ -367,17 +377,221 @@ def requested_effort(kwargs):
     return None
 
 
-def render_content(content):
+# --- Multimodal attachments -------------------------------------------
+# Hermes sends local media as base64 data URLs in OpenAI-style parts
+# (image_url/video_url/input_audio/file); OpenCode ACP accepts image
+# blocks (base64) and resource blocks (blob, any MIME: pdf/video/
+# audio side door), and advertises promptCapabilities image +
+# embeddedContext (no audio blocks -- those are silently dropped by
+# OpenCode, so audio rides a resource blob). Remote http(s) media
+# degrades to a text link inside OpenCode (model does not see the
+# pixels); phase 1 forwards it as resource_link and says so in the
+# transcript placeholder instead of fetching bytes (SSRF/size guards
+# would be needed). Transcript text never carries base64: a digest
+# placeholder keeps canonical hashes stable and token cost bounded,
+# while the bytes ride as ACP blocks appended after the text block.
+_DATA_URL_RE = re.compile(r"^data:([^;,]+)?(;base64)?,(.*)$", re.DOTALL)
+_MEDIA_TYPES = frozenset({
+    "image_url", "video_url", "audio_url", "input_audio", "file",
+    "input_file", "image", "document", "resource", "resource_link",
+})
+
+
+def _modality_for_mime(mime, fallback=None):
+    mime = (mime or "").lower()
+    if mime == "application/pdf":
+        return "pdf"
+    for modality in ("image", "audio", "video"):
+        if mime.startswith(modality + "/"):
+            return modality
+    return fallback or "file"
+
+
+def _parse_data_url(url):
+    """(mime, base64_data) for a base64 data URL, else (None, None)."""
+    match = _DATA_URL_RE.match(url or "")
+    if not match or not match.group(2):
+        return None, None
+    return (match.group(1) or "application/octet-stream").lower(), \
+        match.group(3).strip()
+
+
+def _media_item(item):
+    """One content part -> media dict or None for text parts.
+
+    {modality, mime, data (base64 or None), uri (remote/file or
+    None), name}. Unknown non-text part types raise: silently
+    dropping an attachment would let the model answer as if it saw
+    something it never received."""
+    if isinstance(item, str):
+        return None
+    if not isinstance(item, dict):
+        return None
+    kind = item.get("type")
+    if kind in (None, "text", "input_text", "output_text"):
+        return None
+    if kind not in _MEDIA_TYPES:
+        raise ValueError(
+            f"OpenCode Bridge cannot forward attachment part type "
+            f"{kind!r}; remove it or convert it to text/image/pdf")
+    name = item.get("filename") or item.get("name")
+    url = None
+    mime = item.get("mimeType") or item.get("mime_type") or item.get("media_type")
+    data = None
+    if kind in ("image_url", "video_url", "audio_url"):
+        section = item.get(kind)
+        url = section.get("url") if isinstance(section, dict) else section
+        fallback = kind.split("_")[0]
+    elif kind == "input_audio":
+        section = item.get("input_audio") or {}
+        data = section.get("data")
+        fmt = str(section.get("format") or "wav").lower()
+        mime = mime or ("audio/mpeg" if fmt == "mp3" else f"audio/{fmt}")
+        fallback = "audio"
+    elif kind in ("file", "input_file"):
+        section = item.get("file") or item.get("input_file") or {}
+        if isinstance(section, dict):
+            name = name or section.get("filename") or section.get("name")
+            mime = mime or section.get("mime_type") or section.get("mimeType")
+            url = section.get("file_data") or section.get("url") \
+                or section.get("data")
+            if url and not str(url).startswith(("data:", "http://", "https://", "file://")):
+                data, url = str(url), None  # bare base64
+        fallback = "file"
+    elif kind in ("image", "document"):
+        source = item.get("source") if isinstance(item.get("source"), dict) else {}
+        mime = mime or source.get("media_type") or source.get("mimeType")
+        data = item.get("data") or source.get("data")
+        url = item.get("url") or source.get("url")
+        fallback = "image" if kind == "image" else "pdf"
+    elif kind == "resource":
+        resource = item.get("resource") or {}
+        if resource.get("text") and not resource.get("blob"):
+            return None  # embedded text, handled as text
+        mime = mime or resource.get("mimeType")
+        data = resource.get("blob")
+        url = resource.get("uri")
+        name = name or resource.get("name")
+        fallback = "file"
+    else:  # resource_link
+        url = item.get("uri") or item.get("url")
+        fallback = "file"
+    if url and isinstance(url, str) and url.startswith("data:"):
+        parsed_mime, parsed_data = _parse_data_url(url)
+        if parsed_data is None:
+            raise ValueError(
+                "OpenCode Bridge media attachment is a non-base64 "
+                "data URL; cannot forward it")
+        mime = mime or parsed_mime
+        data, url = parsed_data, None
+    mime = mime.lower() if isinstance(mime, str) and mime else None
+    modality = _modality_for_mime(mime, fallback)
+    if modality == "file" and fallback in ("image", "audio", "video", "pdf"):
+        modality = fallback
+    return {"modality": modality, "mime": mime, "data": data,
+            "uri": url if isinstance(url, str) and url else None,
+            "name": str(name) if name else None}
+
+
+def _media_placeholder(media):
+    digest = hashlib.sha256(
+        (media.get("data") or media.get("uri") or "").encode()).hexdigest()[:16]
+    label = media["modality"]
+    detail = media.get("mime") or "unknown type"
+    if media.get("uri") and not media.get("data"):
+        return (f"[{label} attached: {detail}, remote link "
+                f"(model may not see the content) sha256:{digest}]")
+    return f"[{label} attached: {detail} sha256:{digest}]"
+
+
+def _content_parts(content):
+    """(text, [media]) for one message content value."""
     if content is None:
-        return ""
+        return "", []
     if isinstance(content, str):
-        return content
+        return content, []
     if isinstance(content, list):
-        if any(isinstance(item, dict) and item.get("type") not in (None, "text", "input_text", "output_text") for item in content):
-            raise ValueError("OpenCode Bridge is text-only; image/audio attachments are not forwarded")
-        return "\n".join(item if isinstance(item, str) else str(item.get("text", ""))
-                         for item in content if isinstance(item, (str, dict)))
-    return json.dumps(content, ensure_ascii=False)
+        texts, media = [], []
+        for item in content:
+            found = _media_item(item)
+            if found is not None:
+                media.append(found)
+                texts.append(_media_placeholder(found))
+            elif isinstance(item, str):
+                texts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") == "resource":
+                    resource = item.get("resource") or {}
+                    if resource.get("text"):
+                        texts.append(str(resource["text"]))
+                        continue
+                texts.append(str(item.get("text", "")))
+        return "\n".join(texts), media
+    return json.dumps(content, ensure_ascii=False), []
+
+
+def render_content(content):
+    return _content_parts(content)[0]
+
+
+def media_items(messages):
+    """All media attachments in a message segment, in order."""
+    items = []
+    for message in messages or []:
+        if isinstance(message, dict):
+            items.extend(_content_parts(message.get("content"))[1])
+    return items
+
+
+def media_blocks(messages, budget_chars=MAX_MEDIA_B64_CHARS):
+    """(ACP prompt blocks, omitted_count) for a segment's media.
+
+    Newest attachments win the base64 budget (seed/reseed of a long
+    history); older ones are omitted as blocks but remain digest
+    placeholders in the transcript text. A single attachment larger
+    than the whole budget is an explicit error, never a silent
+    omission of the thing the user just attached."""
+    items = media_items(messages)
+    blocks = [None] * len(items)
+    used, omitted = 0, 0
+    for index in range(len(items) - 1, -1, -1):
+        media = items[index]
+        data = media.get("data")
+        if data:
+            if len(data) > budget_chars and index == len(items) - 1:
+                # The attachment the user just sent: explicit error.
+                # An older oversize attachment on reseed is omitted
+                # like any over-budget older item.
+                raise ValueError(
+                    f"OpenCode Bridge attachment ({media['modality']}, "
+                    f"{media.get('mime') or 'unknown type'}) is "
+                    f"{len(data)} base64 chars, over the "
+                    f"{budget_chars}-char media limit; shrink it first")
+            if used + len(data) > budget_chars:
+                omitted += 1
+                continue
+            used += len(data)
+            if media["modality"] == "image":
+                blocks[index] = {"type": "image",
+                                 "mimeType": media.get("mime") or "image/png",
+                                 "data": data}
+            else:
+                blocks[index] = {"type": "resource", "resource": {
+                    "uri": "attachment:///" + (media.get("name")
+                                               or media["modality"]),
+                    "mimeType": media.get("mime") or "application/octet-stream",
+                    "blob": data}}
+        elif media.get("uri"):
+            block = {"type": "resource_link", "uri": media["uri"],
+                     "name": media.get("name") or media["modality"]}
+            if media.get("mime"):
+                block["mimeType"] = media["mime"]
+            blocks[index] = block
+        else:
+            omitted += 1
+    return [b for b in blocks if b is not None], omitted
+
+
 
 
 def _render_message(message):
@@ -415,15 +629,11 @@ def _canonical_content(content):
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and item.get("type") in (None, "text", "input_text", "output_text"):
-                parts.append(str(item.get("text", "")))
-            else:
-                return json.dumps(content, sort_keys=True, ensure_ascii=False, default=str)
-        return "\n".join(parts)
+        # Media parts canonicalize to their digest placeholder: the
+        # hash covers the attachment bytes, representation churn
+        # (data URL vs bare base64) does not diverge, and raw
+        # base64 never lands in fingerprints/state.
+        return _content_parts(content)[0]
     return json.dumps(content, sort_keys=True, ensure_ascii=False, default=str)
 
 
@@ -2054,7 +2264,7 @@ class _ParkedPrompt:
     batch or final), with only that segment's new text/reasoning."""
 
     def __init__(self, client, conn, prompt, sid, tools, tool_choice,
-                 model=None, effort=None):
+                 model=None, effort=None, media=None):
         self.client, self.conn, self.sid = client, conn, sid
         self.server = conn.companion
         self.tools, self.tool_choice = tools, tool_choice
@@ -2080,10 +2290,10 @@ class _ParkedPrompt:
         self.aborted = False
         conn._parked_prompt = self
         self.thread = threading.Thread(
-            target=self._run, args=(prompt,), daemon=True)
+            target=self._run, args=(prompt, media or []), daemon=True)
         self.thread.start()
 
-    def _run(self, prompt):
+    def _run(self, prompt, media=()):
         try:
             # Approval parking can outlive one Hermes turn timeout;
             # segment waits govern active model work, this deadline
@@ -2092,7 +2302,8 @@ class _ParkedPrompt:
             self.result = self.conn.request(
                 "session/prompt",
                 {"sessionId": self.sid,
-                 "prompt": [{"type": "text", "text": prompt}]},
+                 "prompt": [{"type": "text", "text": prompt},
+                            *media]},
                 12 * 3600.0,
                 text_parts=self.text_parts,
                 reasoning_parts=self.reasoning_parts)
@@ -2263,6 +2474,7 @@ class OpenCodeBridgeClient:
         self._connections = set()
         self._max_tokens = None
         self._last_stop_reason = None
+        self._modalities_cache = ({}, 0.0)
         self._stream_local = threading.local()
 
     def cancel(self):
@@ -2840,12 +3052,61 @@ class OpenCodeBridgeClient:
                     + "\n\n" + delta)
         return delta
 
+    def _model_modalities(self):
+        """Live per-model input/output modalities, cached 10 min.
+        Only consulted on media turns, so text turns never spawn
+        the catalog subprocess."""
+        cached, at = self._modalities_cache
+        if cached and time.monotonic() - at <= 600.0:
+            return cached
+        try:
+            found = model_modalities(self.command, self.workspace,
+                                     timeout=10.0)
+        except Exception:
+            found = {}
+        self._modalities_cache = (found, time.monotonic())
+        return found
+
+    def _gate_media(self, model, items):
+        """Fail BEFORE prompting when the selected model's declared
+        input modalities exclude an attached modality: no quota
+        burn, no silent drop, no model answering blind. Unknown
+        modalities (model absent from catalog) pass through and
+        OpenCode's own gate answers."""
+        if not items:
+            return
+        canonical = decode_model_id(model) or model
+        declared = (self._model_modalities().get(canonical) or {}).get("input")
+        for media in items:
+            if modality_supported(declared, media["modality"],
+                                  media.get("mime")) is False:
+                error = ValueError(
+                    f"Model {canonical} does not support "
+                    f"{media['modality']} input (declared input: "
+                    f"{', '.join(declared or [])}); attachment not "
+                    f"sent. Switch to a model with "
+                    f"{media['modality']} input.")
+                error._bridge_pre_prompt = True
+                raise error
+
     def _prompt_on(self, conn, prompt, timeout_seconds, sid=None,
                    tools=None, tool_choice=None, model=None,
-                   effort=None):
+                   effort=None, media_messages=None):
         # ACP session/prompt has no maxTokens parameter (verified in
         # OpenCode ACP source); the only honest lever is an explicit
         # output-limit instruction plus surfacing vendor stopReason.
+        # Media in exactly the segment being sent (seed = full
+        # transcript, delta = new rows only, so prior attachments
+        # already in the OpenCode session are never re-sent or
+        # re-gated after a model switch).
+        blocks, omitted = [], 0
+        if media_messages:
+            self._gate_media(model, media_items(media_messages))
+            blocks, omitted = media_blocks(media_messages)
+            if omitted:
+                prompt += (f"\n\n[{omitted} older attachment(s) "
+                           "omitted on reseed; digest placeholders "
+                           "above mark where they were.]")
         limit = getattr(getattr(conn, "client", None), "_max_tokens", None)
         if isinstance(limit, int) and limit > 0:
             prompt += f"\n\nOutput limit: keep your entire response within about {limit} tokens."
@@ -2873,6 +3134,7 @@ class OpenCodeBridgeClient:
               prompt_len=len(prompt), tools=len(_names),
               tool_names=",".join(_names), model=model or "unknown",
               effort=effort or "default",
+              media=len(blocks),
               tools_chars=len(json.dumps(
                   _exposed_defs if _exposed_defs is not None else tools or [],
                   ensure_ascii=False)))
@@ -2882,7 +3144,8 @@ class OpenCodeBridgeClient:
             companion.begin_prompt(sid)
             parked = _ParkedPrompt(self, conn, prompt, sid,
                                    tools, tool_choice,
-                                   model=model, effort=effort)
+                                   model=model, effort=effort,
+                                   media=blocks)
             return parked.wait_segment(timeout_seconds)
         # Envelope connection: content is withheld from the stream
         # until parsed, gated on the ACTUAL connection protocol --
@@ -2893,7 +3156,7 @@ class OpenCodeBridgeClient:
         sink = getattr(self, "_stream_sink", None)
         text = _StreamParts("content", None)
         reasoning = _StreamParts("reasoning", sink)
-        result = conn.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
+        result = conn.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}, *blocks]},
                      timeout_seconds, text_parts=text, reasoning_parts=reasoning)
         conn.last_stop_reason = result.get("stopReason") if isinstance(result, dict) else None
         if getattr(conn, "client", None) is not None:
@@ -2903,7 +3166,8 @@ class OpenCodeBridgeClient:
             raise RuntimeError("OpenCode returned no assistant text; not treating this as success")
         return _Outcome(answer, "".join(reasoning))
 
-    def _run_prompt(self, prompt, *, model, timeout_seconds, effort=None):
+    def _run_prompt(self, prompt, *, model, timeout_seconds, effort=None,
+                    messages=None):
         canonical = decode_model_id(model)
         if not canonical:
             raise ValueError(f"OpenCode Bridge cannot parse model id: {model!r}")
@@ -2911,7 +3175,9 @@ class OpenCodeBridgeClient:
                              os.environ.get("HERMES_HOME", "") + "|stateless|" + uuid.uuid4().hex)
         try:
             self._configure(conn, canonical, effort, timeout_seconds)
-            return self._prompt_on(conn, prompt, timeout_seconds)
+            return self._prompt_on(conn, prompt, timeout_seconds,
+                                   tools=None, model=canonical,
+                                   effort=effort, media_messages=messages)
         finally:
             conn.close()
 
@@ -2944,7 +3210,8 @@ class OpenCodeBridgeClient:
                     timeout_seconds, sid=fork_sid,
                     tools=tools, tool_choice=tool_choice,
                     model=decode_model_id(model) if model else pooled.model,
-                    effort=effort if model else pooled.effort)
+                    effort=effort if model else pooled.effort,
+                    media_messages=delta)
             except BaseException as exc:
                 # Prompt may have landed/billed: caller must not run a
                 # second stateless prompt for the same Hermes turn.
@@ -3116,12 +3383,16 @@ class OpenCodeBridgeClient:
                     tools_changed=tools_hash != current_tools_hash,
                     reteach=reteach),
                 timeout_seconds, tools=tools, tool_choice=tool_choice,
-                model=canonical_model, effort=effort)
-        except BaseException:
+                model=canonical_model, effort=effort,
+                media_messages=system_update + delta)
+        except BaseException as exc:
             # Prompt phase (not configure): the turn may already be
             # recorded in the session. Caller marks it uncertain so a
-            # Hermes retry never re-sends the same delta.
-            conn._prompt_failed = True
+            # Hermes retry never re-sends the same delta. A
+            # pre-prompt gate failure (unsupported modality) sent
+            # nothing, so it must not mark the session uncertain.
+            conn._prompt_failed = not getattr(
+                exc, "_bridge_pre_prompt", False)
             raise
         return outcome, tools_hash
 
@@ -3146,7 +3417,8 @@ class OpenCodeBridgeClient:
             outcome = self._prompt_on(
                 conn, self._seed_prompt(conn, messages, tools, tool_choice),
                 timeout_seconds, tools=tools, tool_choice=tool_choice,
-                model=canonical_model, effort=effort)
+                model=canonical_model, effort=effort,
+                media_messages=messages)
             answer, reasoning = outcome
         except BaseException:
             if not conn.close(delete_session=True, remove_workspace=False):
@@ -3356,7 +3628,8 @@ class OpenCodeBridgeClient:
             outcome = self._prompt_on(
                 conn, self._seed_prompt(conn, messages, tools, tool_choice),
                 timeout_seconds, tools=tools, tool_choice=tool_choice,
-                model=canonical_model, effort=effort)
+                model=canonical_model, effort=effort,
+                media_messages=messages)
             answer, reasoning = outcome
         except BaseException:
             if not conn.close(delete_session=True, remove_workspace=False):
@@ -3675,7 +3948,7 @@ class OpenCodeBridgeClient:
                 return self._run_prompt(
                     render_prompt(messages, tools, tool_choice),
                     model=model, timeout_seconds=timeout_seconds,
-                    effort=effort)
+                    effort=effort, messages=messages)
             try:
                 outcome = self._run_forked(
                     pooled, system_update + delta,
@@ -3699,7 +3972,7 @@ class OpenCodeBridgeClient:
                 return self._run_prompt(
                     render_prompt(messages, tools, tool_choice),
                     model=model, timeout_seconds=timeout_seconds,
-                    effort=effort)
+                    effort=effort, messages=messages)
         if delta:
             if not self._ensure_main_mode(
                     pooled, timeout_seconds, tools, tool_choice):
@@ -3769,7 +4042,7 @@ class OpenCodeBridgeClient:
             return self._run_prompt(render_prompt(messages, tools, tool_choice),
                                     model=model,
                                     timeout_seconds=timeout_seconds,
-                                    effort=effort)
+                                    effort=effort, messages=messages)
         candidate_hashes = pooled.candidate_hashes
         candidate_roles = pooled.candidate_roles
         if (candidate_hashes and not pooled.candidate_uncertain
@@ -4088,7 +4361,8 @@ class OpenCodeBridgeClient:
                                         conn, messages, tools, tool_choice),
                                     timeout_seconds,
                                     tools=tools, tool_choice=tool_choice,
-                                    model=canonical_model, effort=effort)
+                                    model=canonical_model, effort=effort,
+                                    media_messages=messages)
                                 answer, reasoning = outcome
                             except BaseException:
                                 conn.close(delete_session=True,
@@ -4145,7 +4419,7 @@ class OpenCodeBridgeClient:
                 return self._run_prompt(
                     render_prompt(messages, tools, tool_choice),
                     model=model, timeout_seconds=timeout_seconds,
-                    effort=effort)
+                    effort=effort, messages=messages)
             except BaseException:
                 release_claim()
                 raise
@@ -4217,7 +4491,7 @@ class OpenCodeBridgeClient:
             outcome = self._run_prompt(
                 prompt, model=model,
                 timeout_seconds=effective_timeout(timeout),
-                effort=requested_effort(kwargs))
+                effort=requested_effort(kwargs), messages=messages)
         text, reasoning = outcome
         native_calls = getattr(outcome, "calls", [])
         if native_calls:
