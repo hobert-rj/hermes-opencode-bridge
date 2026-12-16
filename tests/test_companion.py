@@ -79,7 +79,8 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(r1.choices[0].finish_reason, "tool_calls")
         self.assertEqual(len(message.tool_calls), 1)
         call = message.tool_calls[0]
-        self.assertEqual(call.id, "companion-call-1")
+        self.assertTrue(call.id.startswith("call_"))
+        self.assertNotEqual(call.id, "companion-call-1")
         self.assertEqual(call.function.name, "check_connection")
         self.assertEqual(json.loads(call.function.arguments),
                          {"status": "ok"})
@@ -117,17 +118,21 @@ class CompanionTests(unittest.TestCase):
         m1 = [{"role": "user", "content": "check both"}]
         r1 = self.call(m1, scenario="companion-parallel")
         calls = r1.choices[0].message.tool_calls
-        self.assertEqual({c.id for c in calls},
-                         {"parallel-1", "parallel-2"})
+        self.assertEqual(len({c.id for c in calls}), 2)
+        self.assertTrue(all(c.id.startswith("call_") for c in calls))
         m2 = m1 + [{"role": "assistant", "content": "",
                     "tool_calls": [
                         {"id": c.id, "type": "function",
                          "function": {"name": c.function.name,
                                       "arguments": c.function.arguments}}
                         for c in calls]}] + [
-            {"role": "tool", "tool_call_id": "parallel-1",
+            {"role": "tool", "tool_call_id": next(
+                c.id for c in calls
+                if json.loads(c.function.arguments)["status"] == "one"),
              "content": "first"},
-            {"role": "tool", "tool_call_id": "parallel-2",
+            {"role": "tool", "tool_call_id": next(
+                c.id for c in calls
+                if json.loads(c.function.arguments)["status"] == "two"),
              "content": "second"}]
         r2 = self.call(m2, scenario="companion-parallel")
         self.assertEqual(r2.choices[0].message.content,

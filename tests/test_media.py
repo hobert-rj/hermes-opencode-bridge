@@ -81,8 +81,7 @@ class CatalogModalitiesTests(unittest.TestCase):
 
 class MediaBlockTests(unittest.TestCase):
     def test_image_block_and_placeholder(self):
-        blocks, omitted = acp.media_blocks([image_message()])
-        self.assertEqual(omitted, 0)
+        blocks = acp.media_blocks([image_message()])
         self.assertEqual(blocks, [{"type": "image",
                                    "mimeType": "image/png",
                                    "data": PNG_B64}])
@@ -100,8 +99,7 @@ class MediaBlockTests(unittest.TestCase):
             {"type": "input_audio", "input_audio": {
                 "data": PNG_B64, "format": "wav"}},
         ]}]
-        blocks, omitted = acp.media_blocks(messages)
-        self.assertEqual(omitted, 0)
+        blocks = acp.media_blocks(messages)
         self.assertEqual([b["type"] for b in blocks],
                          ["resource", "resource", "resource"])
         self.assertEqual(
@@ -115,12 +113,12 @@ class MediaBlockTests(unittest.TestCase):
         messages = [{"role": "user", "content": [
             {"type": "image_url",
              "image_url": {"url": "https://example.test/x.png"}}]}]
-        blocks, _ = acp.media_blocks(messages)
+        blocks = acp.media_blocks(messages)
         self.assertEqual(blocks[0]["type"], "resource_link")
         self.assertIn("remote link",
                       acp.render_content(messages[0]["content"]))
 
-    def test_budget_keeps_newest_omits_older(self):
+    def test_no_bridge_media_budget_forwards_all(self):
         big = base64.b64encode(b"x" * 300).decode()
         messages = [{"role": "user", "content": [
             {"type": "image_url",
@@ -128,14 +126,9 @@ class MediaBlockTests(unittest.TestCase):
             {"type": "image_url",
              "image_url": {"url": f"data:image/png;base64,{PNG_B64}"}},
         ]}]
-        blocks, omitted = acp.media_blocks(
-            messages, budget_chars=len(PNG_B64) + 10)
-        self.assertEqual(omitted, 1)
-        self.assertEqual(blocks[0]["data"], PNG_B64)  # newest kept
-
-    def test_single_oversize_is_explicit_error(self):
-        with self.assertRaises(ValueError):
-            acp.media_blocks([image_message()], budget_chars=4)
+        blocks = acp.media_blocks(messages)
+        self.assertEqual([b["data"] for b in blocks], [big, PNG_B64])
+        self.assertFalse(hasattr(acp, "MAX_MEDIA_B64_CHARS"))
 
     def test_unknown_part_type_raises(self):
         with self.assertRaises(ValueError):
@@ -158,8 +151,8 @@ class MediaBlockTests(unittest.TestCase):
                            + base64.b64encode(b"other").decode()}}]}])
         self.assertNotEqual(one, changed)
 
-    def test_frame_cap_fits_screenshots(self):
-        self.assertGreaterEqual(acp.MAX_FRAME, 16 * 1024 * 1024)
+    def test_no_bridge_frame_cap(self):
+        self.assertFalse(hasattr(acp, "MAX_FRAME"))
 
 
 class GateTests(unittest.TestCase):
@@ -334,7 +327,93 @@ def load_profile_module():
                 sys.modules[key] = value
 
 
+class ToolResultPayloadTests(unittest.TestCase):
+    def _client(self, modalities):
+        client = acp.OpenCodeFreeClient.__new__(acp.OpenCodeFreeClient)
+        client._model_modalities = lambda *a, **k: modalities
+        return client
+
+    def test_image_structured_content_vision_model(self):
+        client = self._client({"opencode/deepseek-v4.1-flash-free":
+                               {"input": ["text", "image"]}})
+        payload = client._tool_result_payload(
+            [{"type": "text", "text": "Image loaded"},
+             {"type": "image_url", "image_url": {
+                 "url": f"data:image/png;base64,{PNG_B64}"}}],
+            "opencode__deepseek-v4.1-flash-free")
+        self.assertEqual(payload["content"][-1]["type"], "file")
+        self.assertEqual(payload["content"][-1]["mime"], "image/png")
+        self.assertTrue(payload["content"][-1]["uri"].startswith(
+            "data:image/png;base64,"))
+
+    def test_text_only_and_video_fall_back_to_text(self):
+        client = self._client({"opencode/nemotron-3.5-lightning-free":
+                               {"input": ["text"]},
+                               "opencode/mimo-v2.6-flash-free":
+                               {"input": ["text", "image", "video"]}})
+        payload = client._tool_result_payload(
+            [{"type": "image_url", "image_url": {
+                "url": f"data:image/png;base64,{PNG_B64}"}}],
+            "opencode__nemotron-3.5-lightning-free")
+        self.assertIsInstance(payload, str)
+        self.assertIn("[image attached:", payload)
+        payload = client._tool_result_payload(
+            [{"type": "video_url", "video_url": {
+                "url": f"data:video/mp4;base64,{PNG_B64}"}}],
+            "opencode__mimo-v2.6-flash-free")
+        self.assertIsInstance(payload, str)
+
+    def test_large_image_not_bridge_budgeted(self):
+        client = self._client({})
+        big = "A" * (20 * 1024 * 1024)
+        payload = client._tool_result_payload(
+            [{"type": "image_url", "image_url": {
+                "url": f"data:image/png;base64,{big}"}}],
+            "opencode__deepseek-v4.1-flash-free")
+        self.assertIsInstance(payload, dict)
+        self.assertIn(big, payload["content"][-1]["uri"])
+
+
 class ProfileVisionTests(unittest.TestCase):
+    def test_capability_declarations_no_dumb_false(self):
+        module = load_profile_module()
+        profile = module.profile
+        # Provider-wide seams audited against Hermes ProviderProfile.
+        self.assertTrue(profile.supports_vision)
+        self.assertTrue(profile.supports_vision_tool_messages)
+        self.assertTrue(profile.supports_streaming)
+        self.assertTrue(profile.supports_model_listing)
+        self.assertTrue(profile.forwards_max_tokens)
+        self.assertFalse(profile.supports_health_check)
+        self.assertFalse(profile.supports_prompt_cache_key)
+        # Initial per-model: unknown omitted, never False/0/guessed.
+        for caps in dict.values(profile.model_capabilities):
+            self.assertNotIn("supports_vision", caps)
+            self.assertNotIn("supports_tools", caps)
+            self.assertNotIn("context_window", caps)
+            for dead in ("reasoning_efforts", "max_output_tokens",
+                         "input_modalities", "output_modalities"):
+                self.assertNotIn(dead, caps)
+        # Reasoning tri-state: snapshot probed, unknown None.
+        self.assertEqual(
+            profile.supported_reasoning_efforts(
+                "opencode__deepseek-v4.1-flash-free"),
+            ("low", "high", "max"))
+        self.assertEqual(
+            profile.supported_reasoning_efforts(
+                "opencode__mimo-v2.6-flash-free"), ())
+        self.assertIsNone(profile.supported_reasoning_efforts(
+            "opencode__no-such-model-free"))
+        # Unknown context: None, Hermes chain decides.
+        module.cache_metadata = lambda: {}
+        module.model_metadata_sources = lambda *a, **k: ({}, {})
+        self.assertIsNone(profile.get_model_context_length(
+            "opencode__no-such-model-free"))
+
+    def test_native_tool_result_vision_declared(self):
+        module = load_profile_module()
+        self.assertTrue(module.profile.supports_vision)
+        self.assertTrue(module.profile.supports_vision_tool_messages)
     def test_initial_capabilities_omit_vision_unknown(self):
         module = load_profile_module()
         for capabilities in module.profile.model_capabilities.values():
@@ -355,6 +434,9 @@ class ProfileVisionTests(unittest.TestCase):
                 "freemodel__claude-haiku-5.5":
                     {"input": ["text", "image"], "output": ["text"]},
             })
+        module._SEED.update(at=module.time.monotonic(),
+                            command=module.opencode_command(),
+                            source="api", api_attempted=True)
         self.assertEqual(profile.default_vision_model(),
                          "opencode__deepseek-v4.1-flash-free")
         self.assertEqual(profile.resolve_aux_model(vision=True),
@@ -365,7 +447,8 @@ class ProfileVisionTests(unittest.TestCase):
         module._LIVE["modalities"] = {}
         module._SEED.update(at=module.time.monotonic(),
                             command=module.opencode_command(),
-                            windows={}, modalities={}, api_modalities={})
+                            windows={}, modalities={}, api_modalities={}, metadata={}, api_metadata={},
+                            source="api", api_attempted=True)
         self.assertIsNone(profile.default_vision_model())
         self.assertEqual(profile.resolve_aux_model(vision=True), "")
 
@@ -379,24 +462,32 @@ class ProfileVisionTests(unittest.TestCase):
 
         def fake_sources(command, cwd, timeout=20.0):
             calls.append(command)
-            modalities = {
-                "opencode/deepseek-v4.1-flash-free":
-                    {"input": ["text", "image"], "output": ["text"]},
-                "opencode/nemotron-3.5-lightning-free":
-                    {"input": ["text"], "output": ["text"]},
+            metadata = {
+                "opencode/deepseek-v4.1-flash-free": {
+                    "context_window": 200000, "max_output_tokens": 32000,
+                    "supports_tools": True,
+                    "modalities": {"input": ["text", "image"],
+                                   "output": ["text"]}},
+                "opencode/nemotron-3.5-lightning-free": {
+                    "supports_tools": False,
+                    "modalities": {"input": ["text"],
+                                   "output": ["text"]}},
             }
-            windows = {"opencode/deepseek-v4.1-flash-free": 200000}
-            return windows, modalities, modalities
+            return metadata, metadata
 
-        module.model_catalog_sources = fake_sources
+        module.model_metadata_sources = fake_sources
+        module.cache_metadata = lambda: {}
         profile = module.profile
         self.assertEqual(module._LIVE["models"], None)  # cold
         caps = profile.model_capabilities.get(
             "opencode__deepseek-v4.1-flash-free", {})
         self.assertIs(caps.get("supports_vision"), True)
         self.assertEqual(caps.get("context_window"), 200000)
-        self.assertEqual(caps.get("input_modalities"),
-                         ["text", "image"])
+        # Dead keys are not emitted into model_capabilities
+        # (Hermes does not consume them there).
+        self.assertNotIn("input_modalities", caps)
+        self.assertNotIn("max_output_tokens", caps)
+        self.assertIs(caps.get("supports_tools"), True)
         # Text-only declares False; canonical slash form resolves
         # to the same encoded declaration.
         caps = profile.model_capabilities.get(
@@ -411,6 +502,26 @@ class ProfileVisionTests(unittest.TestCase):
                          "opencode__deepseek-v4.1-flash-free")
         # One catalog read per TTL, not per access.
         self.assertEqual(len(calls), 1)
+
+    def test_cold_seed_cache_first_skips_hung_api(self):
+        # Cache DB knows the model: seed must not wait on
+        # `opencode api model.list` (hung/contended in gateway
+        # environments -> 10s stall, unknown declaration, text
+        # routing). API must not be called at all.
+        module = load_profile_module()
+        module.cache_metadata = lambda: {
+            "opencode/deepseek-v4.1-flash-free": {
+                "context_window": 200000,
+                "modalities": {"input": ["text", "image"],
+                               "output": ["text"]}}}
+
+        def hung_sources(command, cwd, timeout=20.0):
+            raise AssertionError("api must not be called")
+
+        module.model_metadata_sources = hung_sources
+        caps = module.profile.model_capabilities.get(
+            "opencode__deepseek-v4.1-flash-free", {})
+        self.assertIs(caps.get("supports_vision"), True)
 
 
 if __name__ == "__main__":

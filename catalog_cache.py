@@ -92,6 +92,93 @@ def _modalities_of(model):
     return None
 
 
+def _metadata_of(model):
+    """Truthful per-model metadata from one catalog record.
+
+    Only fields the record actually declares are present: context and
+    output limits, input/output modalities, tool support, and whether
+    temperature is accepted. Absent = unknown; callers must omit the
+    corresponding Hermes declaration instead of inventing False/0.
+    Cache records use models.dev spellings (``tool_call``); server
+    Model.Info uses ``capabilities.tools`` / ``capabilities.temperature``.
+    """
+    if not isinstance(model, dict):
+        return {}
+    found = {}
+    context = _context_of(model)
+    if context:
+        found["context_window"] = context
+    limit = model.get("limit") if isinstance(model.get("limit"), dict) else {}
+    output = limit.get("output")
+    if isinstance(output, int) and not isinstance(output, bool) and output > 0:
+        found["max_output_tokens"] = output
+    modalities = _modalities_of(model)
+    if modalities:
+        found["modalities"] = modalities
+    capabilities = model.get("capabilities") if isinstance(model.get("capabilities"), dict) else {}
+    tools = capabilities.get("tools")
+    if not isinstance(tools, bool):
+        tools = model.get("tool_call")
+    if isinstance(tools, bool):
+        found["supports_tools"] = tools
+    temperature = capabilities.get("temperature")
+    if not isinstance(temperature, bool):
+        temperature = model.get("temperature")
+    if isinstance(temperature, bool):
+        found["supports_temperature"] = temperature
+    variants = model.get("variants")
+    # Empty variants = UNKNOWN, not "no reasoning": OpenCode's
+    # variant resolver returns [] when the model's package/protocol
+    # is unknown (core/src/variant.ts resolve()), so declaring ()
+    # would falsely strip the effort picker and overwrite an ACP
+    # probe that settled real variants. Omit the key; the caller
+    # probes. "thinking" is a toggle-on spelling, not a ladder
+    # level: advertising it as an effort lets a clamp escalate a
+    # low/none request into thinking-on, so it is filtered here
+    # (a literal "none" toggle-off variant is kept).
+    efforts = []
+    if isinstance(variants, list):
+        for variant in variants:
+            value = variant.get("id") if isinstance(variant, dict) else variant
+            if isinstance(value, str) and value and value not in (
+                    "default", "thinking") and value not in efforts:
+                efforts.append(value)
+    elif isinstance(variants, dict):
+        efforts = [key for key in variants
+                   if isinstance(key, str) and key not in (
+                       "default", "thinking")]
+    if efforts:
+        found["reasoning_efforts"] = tuple(efforts)
+    family = model.get("family")
+    if isinstance(family, str) and family:
+        found["model_family"] = family
+    cost = model.get("cost")
+    if isinstance(cost, (dict, list)):
+        found["cost"] = cost
+    return found
+
+
+def merge_metadata(base, overlay):
+    """Field-level merge: overlay wins only for fields it actually
+    declares. A wholesale dict.update loses known cache fields
+    (context, modalities, variants) whenever the API record for the
+    same model is thinner (context=0/missing, no variants). Nested
+    modalities merge per direction; empty cost/variants in the
+    overlay never erase a known base value."""
+    merged = dict(base or {})
+    for key, value in (overlay or {}).items():
+        if key == "modalities" and isinstance(value, dict) \
+                and isinstance(merged.get(key), dict):
+            combined = dict(merged[key])
+            combined.update({k: v for k, v in value.items() if v})
+            merged[key] = combined
+        elif value in (None, (), [], {}):
+            continue
+        else:
+            merged[key] = value
+    return merged
+
+
 def _record_id(model, provider_hint=None):
     if not isinstance(model, dict):
         return None
@@ -136,7 +223,7 @@ def _api_payload(command, cwd, timeout=20.0):
     try:
         proc = subprocess.run(
             [command, "api", "model.list"],
-            cwd=cwd, capture_output=True, text=True, timeout=max(1.0, min(float(timeout), 20.0)))
+            cwd=cwd, capture_output=True, text=True, timeout=max(0.1, float(timeout)))
         if proc.returncode != 0:
             return None
         return json.loads(proc.stdout)
@@ -176,6 +263,39 @@ def _cache_records():
     return []
 
 
+def cache_metadata():
+    """{canonical: metadata} from the CLI catalog cache DB only."""
+    metadata = {}
+    for model, provider_hint in _cache_records():
+        canonical = _record_id(model, provider_hint)
+        found = _metadata_of(model)
+        if canonical and found:
+            metadata[canonical] = found
+    return metadata
+
+
+def model_metadata_sources(command=None, cwd=None, timeout=20.0):
+    """(metadata, api_metadata), canonical-keyed.
+
+    ``api_metadata`` is only what the server API itself listed
+    (connected providers' actual models); merged metadata also fills
+    gaps from the CLI catalog cache. Callers picking a model to
+    prompt (aux vision) must prefer the API list."""
+    metadata = cache_metadata()
+    api_metadata = {}
+    payload = _api_payload(command, cwd, timeout)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    for model in data if isinstance(data, list) else []:
+        canonical = _record_id(model)
+        found = _metadata_of(model)
+        if canonical and found:
+            api_metadata[canonical] = found
+    for canonical, found in api_metadata.items():
+        metadata[canonical] = merge_metadata(
+            metadata.get(canonical), found)
+    return metadata, api_metadata
+
+
 def model_catalog_sources(command=None, cwd=None, timeout=20.0):
     """(windows, modalities, api_modalities), canonical-keyed.
 
@@ -200,8 +320,31 @@ def model_catalog_sources(command=None, cwd=None, timeout=20.0):
     if payload is not None:
         windows.update(parse_model_list(payload))
         api_modalities = parse_model_modalities(payload)
-        modalities.update(api_modalities)
+        for canonical, found in api_modalities.items():
+            combined = dict(modalities.get(canonical) or {})
+            combined.update(found)  # per-direction, cache fills gaps
+            modalities[canonical] = combined
     return windows, modalities, api_modalities
+
+
+def cache_catalog():
+    """(windows, modalities) from the CLI catalog cache DB only.
+
+    Local file read, no subprocess: fast enough for cold-process
+    image routing, and immune to a hung/contended
+    `opencode api model.list` server call."""
+    windows, modalities = {}, {}
+    for model, provider_hint in _cache_records():
+        canonical = _record_id(model, provider_hint)
+        if not canonical:
+            continue
+        context = _context_of(model)
+        if context:
+            windows[canonical] = context
+        found = _modalities_of(model)
+        if found:
+            modalities[canonical] = found
+    return windows, modalities
 
 
 def model_catalog(command=None, cwd=None, timeout=20.0):

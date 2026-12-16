@@ -64,7 +64,8 @@ def companion_call(call_id, name, arguments, session_id):
         headers={"Authorization": "Bearer " + token,
                  "Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=30) as response:
-        return json.loads(response.read())["output"]
+        payload = json.loads(response.read())
+        return json.dumps(payload) if payload.get("content") else payload["output"]
 
 for line in sys.stdin:
     request = json.loads(line)
@@ -74,7 +75,11 @@ for line in sys.stdin:
             print("not-json", flush=True)
             continue
         result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif method == "session/cancel":
+        log({"event": "session/cancel", "session": request["params"].get("sessionId")})
+        continue
     elif method == "session/new":
+        SESSION_ID = "fake-" + uuid.uuid4().hex[:8]
         result = {"sessionId": SESSION_ID, "configOptions": config()}; log({"event": "session/new", "session": SESSION_ID, "cwd": request["params"].get("cwd")})
     elif method == "session/resume":
         if SCENARIO == "resume-transient":
@@ -116,7 +121,30 @@ for line in sys.stdin:
                          "uri": b.get("uri")}
                         for b in request["params"]["prompt"][1:]]})
         if SCENARIO == "slow":
-            time.sleep(30)
+            # Block like a long prompt, but read/log a session/cancel
+            # frame if one arrives (POSIX select; Windows sleeps).
+            if os.name == "posix":
+                import select
+                deadline = time.monotonic() + 30
+                cancelled = False
+                while time.monotonic() < deadline:
+                    ready, _, _ = select.select(
+                        [sys.stdin], [], [], 0.1)
+                    if not ready:
+                        continue
+                    line = sys.stdin.readline()
+                    if not line:
+                        sys.exit(0)
+                    frame = json.loads(line)
+                    if frame.get("method") == "session/cancel":
+                        log({"event": "session/cancel",
+                             "session": frame["params"].get("sessionId")})
+                        cancelled = True
+                        break
+                if cancelled:
+                    continue
+            else:
+                time.sleep(30)
         if SCENARIO == "exit":
             sys.exit(3)
         if SCENARIO == "fork-prompt-error" and request["params"]["sessionId"].endswith("-fork"):
@@ -172,6 +200,12 @@ for line in sys.stdin:
                  "arguments": {"goal": "research"}}, sid)
             text = "COMPACT:" + bad + ":" + output
         elif SCENARIO == "companion-parallel":
+            for cid in ("parallel-1", "parallel-2"):
+                send({"jsonrpc": "2.0", "method": "session/update",
+                      "params": {"sessionId": request["params"]["sessionId"],
+                                 "update": {"sessionUpdate": "tool_call",
+                                            "toolCallId": cid,
+                                            "status": "pending"}}})
             outputs = {}
             def run_call(call_id, status):
                 outputs[call_id] = companion_call(
@@ -198,11 +232,23 @@ for line in sys.stdin:
             text = '<hermes_tool_call>{"id":"fake-call","type":"function","function":{"name":"check_connection","arguments":"{\\"status\\":\\"ok\\"}"}}</hermes_tool_call>'
         if SCENARIO == "thought":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "private planning"}}}})
+        if SCENARIO == "stream-delay":
+            # Thought, pause, content in two pieces: a buffered
+            # consumer sees everything at once at the end; a live
+            # stream consumer sees reasoning before content exists.
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking live"}}}})
+            time.sleep(0.6)
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "FAKE_"}}}})
+            time.sleep(0.6)
+            text = "ACP_OK"
         if SCENARIO == "thinking-tool":
             text = 'I should check the workspace first, then inspect files.\n<hermes_tool_call>{"id":"fake-call","type":"function","function":{"name":"check_connection","arguments":"{\\"status\\":\\"ok\\"}"}}</hermes_tool_call>'
         if text:
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}}})
-        result = {"stopReason": "end_turn"}
+        result = {"stopReason": "end_turn", "usage": {
+            "inputTokens": 10, "outputTokens": 3, "totalTokens": 17,
+            "thoughtTokens": 1, "cachedReadTokens": 4,
+            "cachedWriteTokens": 0}}
     else:
         raise AssertionError("Unexpected synthetic request: " + str(method))
     send({"jsonrpc": "2.0", "id": rid, "result": result})

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .launcher import resolve_opencode
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 PROVIDER = "opencode-bridge"
 DISPLAY_NAME = "OpenCode Bridge (ACP)"
 # Hermes' external-process streaming marker: process:// (with
@@ -122,6 +122,116 @@ def _mode_from_profile_files(environ, env_var=MODE_ENV_VAR, yaml_key="mode"):
     return None
 
 
+def _yaml_scalars(lines):
+    """Minimal indentation parse: {(section, ..., key): scalar}.
+
+    Only the plain nested mappings Hermes config uses for the keys
+    streaming_blockers reads; lists/flow mappings are ignored rather
+    than guessed at."""
+    values, stack = {}, []
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        key, sep, val = line.strip().partition(":")
+        if not sep or not key or key.startswith("-"):
+            continue
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = tuple(item[1] for item in stack) + (key.strip(),)
+        val = val.split(" #", 1)[0].strip().strip("'\"")
+        if val:
+            values[path] = val
+        else:
+            stack.append((indent, key.strip()))
+    return values
+
+
+_CONFIG_CACHE = {}
+
+
+def _config_scalars(home):
+    """_yaml_scalars for <home>/config.yaml, cached by (mtime, size):
+    streaming_blockers runs on client-creation/setup paths and must
+    not re-read/parse the file every call."""
+    path = home / "config.yaml"
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    cached = _CONFIG_CACHE.get(key)
+    if cached and cached[0] == (stat.st_mtime_ns, stat.st_size):
+        return cached[1]
+    try:
+        lines = path.read_text(
+            encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    values = _yaml_scalars(lines)
+    _CONFIG_CACHE[key] = ((stat.st_mtime_ns, stat.st_size), values)
+    return values
+
+
+def streaming_blockers(environ=None):
+    """Hermes config values that likely stop live thinking/response
+    rendering for this provider, as human-readable fix lines.
+
+    Hermes decides stream vs buffered before the client is called:
+    ``model.streaming: false`` seeds ``_disable_streaming`` and a
+    legacy ``acp://`` saved/launch base URL hard-blocks in
+    ``_should_stream`` regardless of ``supports_streaming``.
+    ``display.streaming``/``display.show_reasoning`` false hide CLI
+    rendering, and per-platform ``display.platforms.<plat>.*``
+    overrides can re-disable either for one surface. The bridge
+    must not rewrite user config, so it names the likely blocking
+    keys instead of silently rendering only final text.
+
+    Only the profile home whose ``model.provider`` is this provider
+    is authoritative: a multiplexed gateway has several homes, and
+    stopping at the first home that merely has scalars reports
+    another profile's gates (or misses this one's)."""
+    import os
+    env = environ if environ is not None else os.environ
+    for home in _profile_home_candidates(env):
+        values = _config_scalars(home)
+        if not values:
+            continue
+        if values.get(("model", "provider"), "") != PROVIDER:
+            continue
+        blockers = []
+        base_url = values.get(("model", "base_url"), "")
+        if base_url.lower().startswith(("acp://", "acp+tcp://")):
+            blockers.append(
+                f"model.base_url={base_url} hard-blocks Hermes "
+                f"streaming; re-select the bridge model/default so it "
+                f"resaves as {BASE_URL} (or set model.base_url to "
+                f"{BASE_URL})")
+        if values.get(("model", "streaming"), "").lower() in (
+                "false", "0", "no", "off"):
+            blockers.append(
+                "model.streaming=false disables provider streaming; "
+                "set model.streaming to true")
+        for key, effect in (("streaming", "hides token streaming"),
+                            ("show_reasoning", "hides live reasoning")):
+            if values.get(("display", key), "").lower() in (
+                    "false", "0", "no", "off"):
+                blockers.append(
+                    f"display.{key}=false {effect}; "
+                    f"set display.{key} to true (a per-platform "
+                    f"display.platforms.<platform>.{key}=true "
+                    f"exempts only that platform)")
+            for path, value in sorted(values.items()):
+                if (len(path) == 4 and path[:2] == ("display", "platforms")
+                        and path[3] == key
+                        and value.lower() in ("false", "0", "no", "off")):
+                    blockers.append(
+                        f"display.platforms.{path[2]}.{key}=false "
+                        f"{effect} on {path[2]}; set "
+                        f"display.platforms.{path[2]}.{key} to true")
+        return tuple(blockers)
+    return ()
+
 def resolve_mode(value=None, environ=None):
     """Canonical mode name: "companion" (default) or "acp".
     Explicit value wins, else MODE_ENV_VAR from environ/os.environ,
@@ -201,13 +311,10 @@ MODEL_REASONING_EFFORTS = {
 }
 # Full Hermes ladder, used only as the clamp ranking in the ACP client.
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-# Effort probing selects a model in turn (no prompt). Measured ~10-50 ms
-# per model on OpenCode 2.5.1, but an authenticated account can list
-# hundreds of models, so probing is capped and time-boxed; unprobed models
-# are still listed and usable, they just show no thinking picker until a
-# later refresh probes them. opencode/* models are probed first.
-MAX_EFFORT_PROBES = 80
-EFFORT_PROBE_BUDGET_SECONDS = 20.0
+# Effort variants come from OpenCode model.list/cache records first.
+# ACP probing runs only for models the catalog left without variants,
+# inside the same shared discovery deadline as the catalog read and
+# the ACP connect (no second timeout, no model-count cap).
 WORKSPACE = Path(__file__).resolve().parent / "workspace"
 
 
@@ -250,14 +357,52 @@ def normalize_model_id(model):
 
 
 def is_free_model_id(model):
-    """True for OpenCode's own free models, in any accepted id form."""
+    """Suffix-only free check (fallback when no cost record exists)."""
     canonical = decode_model_id(model)
     return bool(canonical) and canonical.startswith("opencode/") and (
         canonical.endswith("-free") or canonical == "opencode/big-pickle")
 
-# Conservative bound used ONLY when the OpenCode CLI cache has no limit
-# for a model; never presented as the model's real window.
-FALLBACK_CONTEXT_WINDOW = 131072
+
+def _cost_input_verdict(cost):
+    """True = declared zero input cost, False = some input cost > 0,
+    None = unknown (empty/missing/non-numeric cost). Shapes: server
+    Model.Info cost is a list of tier records; models.dev cache cost
+    is one dict. An empty list is unknown, NOT free: OpenCode's own
+    preferFree treats [] as free only inside an already-signed-out
+    free-only list (core/src/model.ts), which aux selection cannot
+    assume."""
+    records = cost if isinstance(cost, list) else [cost] \
+        if isinstance(cost, dict) else []
+    seen = False
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        value = record.get("input")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value != value or value in (float("inf"), float("-inf")):
+            continue
+        seen = True
+        if value > 0:
+            return False
+    return True if seen else None
+
+
+def is_free_model(model, metadata=None):
+    """Cost-based free detection for aux/default-vision selection
+    ("never silently paid"): OpenCode's definition is provider
+    ``opencode`` with no cost record charging input > 0
+    (core/src/model.ts preferFree). When a cost record is present
+    it decides -- including empty/unknown cost, which is NOT free
+    and does not fall through to the suffix guess. The ``-free``
+    suffix is only the fallback when no cost record exists at all."""
+    canonical = decode_model_id(model)
+    if not canonical or not canonical.startswith("opencode/"):
+        return False
+    if isinstance(metadata, dict) and "cost" in metadata:
+        return _cost_input_verdict(metadata.get("cost")) is True
+    return is_free_model_id(canonical)
+
 
 
 def resolve_catalog(value=None, environ=None):

@@ -61,9 +61,9 @@ class ConstantsProfileTests(unittest.TestCase):
     def test_process_base_url_and_version(self):
         self.assertEqual(constants.BASE_URL, "process://opencode-bridge")
         self.assertEqual(constants.LEGACY_BASE_URL, "acp://opencode-bridge")
-        self.assertEqual(constants.VERSION, "0.5.1")
+        self.assertEqual(constants.VERSION, "0.5.2")
         self.assertFalse(hasattr(constants, "COMPANION_MODE"))
-        self.assertIn("version: 0.5.1",
+        self.assertIn("version: 0.5.2",
                       (ROOT / "plugin.yaml").read_text())
 
     def test_resolve_mode_empty_and_boolean_spellings(self):
@@ -158,11 +158,12 @@ class CompanionServerReviewTests(unittest.TestCase):
     def test_wait_batch_abort_during_quiet_no_value_error(self):
         thread, result = self.post_async(self.call_payload())
         time.sleep(0.05)
+        self.server.note_tool_update("ses-1", "sibling", "pending")
         waiter = threading.Thread(
             target=lambda: result.update(batch=self.server.wait_batch(
                 time.monotonic() + 5, session_id="ses-1")), daemon=True)
         waiter.start()
-        time.sleep(0.05)  # inside quiet window
+        time.sleep(0.05)  # waiting for announced sibling
         self.server.abort("test abort", session_id="ses-1")
         waiter.join(timeout=5)
         thread.join(timeout=5)
@@ -394,14 +395,16 @@ class ClientReviewTests(unittest.TestCase):
              "function": {"name": c.function.name,
                           "arguments": c.function.arguments}}
             for c in calls]}
+        by_status = {json.loads(c.function.arguments)["status"]: c
+                     for c in calls}
         m2 = m1 + [assistant,
-                   {"role": "tool", "tool_call_id": "parallel-1",
+                   {"role": "tool", "tool_call_id": by_status["one"].id,
                     "content": "first"}]
         r2 = self.call(m2, scenario="companion-parallel")
         self.assertEqual(
             [c.id for c in r2.choices[0].message.tool_calls],
-            ["parallel-2"])
-        m3 = m2 + [{"role": "tool", "tool_call_id": "parallel-2",
+            [by_status["two"].id])
+        m3 = m2 + [{"role": "tool", "tool_call_id": by_status["two"].id,
                     "content": "second"}]
         r3 = self.call(m3, scenario="companion-parallel")
         self.assertEqual(r3.choices[0].message.content,
@@ -486,12 +489,14 @@ class ClientReviewTests(unittest.TestCase):
             {"role": "tool", "tool_call_id": call.id,
              "content": [{"type": "image_url",
                           "image_url": {"url": "data:image/png;base64,x"}}]}]
-        # 0.5.0: image tool result delivers a digest placeholder to
-        # the parked executor (pixels cannot enter a running prompt;
-        # tool-result images route through aux vision) instead of
-        # raising and wedging the parked prompt.
+        # 0.5.2: image tool result delivers structured content
+        # (text + file data-URL part) to the parked executor, so
+        # pixels enter the running prompt natively. Fake ACP echoes
+        # the structured payload; assert the file part rode along.
         result = self.call(m2, scenario="normal")
-        self.assertIn("[image attached: image/png sha256:",
+        self.assertIn('"type": "file"',
+                      result.choices[0].message.content)
+        self.assertIn("data:image/png;base64,x",
                       result.choices[0].message.content)
         self.assertIsNone(self.pooled().parked)
         # A later text turn still works.
@@ -524,6 +529,25 @@ class ClientReviewTests(unittest.TestCase):
                             for c in chunks)
         self.assertEqual(content, "FAKE_ACP_OK")
         self.assertEqual(reasoning, "private planning")
+
+    def test_stream_chunks_arrive_live_not_buffered(self):
+        # Fake ACP: thought, 0.6s, content piece, 0.6s, rest.
+        # A buffered generator would deliver reasoning only with the
+        # terminal chunk (~1.2s); live delivery lands it first.
+        started = time.monotonic()
+        arrivals = []
+        for chunk in self.call(
+                [{"role": "user", "content": "hi"}],
+                scenario="stream-delay", stream=True):
+            delta = chunk.choices[0].delta
+            if delta.reasoning_content:
+                arrivals.append(("reasoning", time.monotonic() - started))
+            if delta.content:
+                arrivals.append(("content", time.monotonic() - started))
+        self.assertEqual([kind for kind, _ in arrivals],
+                         ["reasoning", "content", "content"])
+        self.assertLess(arrivals[0][1], 0.55)
+        self.assertGreater(arrivals[-1][1], 1.1)
 
     def test_stream_sink_shared_client_concurrent_scopes(self):
         client = self.client("thought")

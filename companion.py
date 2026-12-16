@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
 import threading
 import time
@@ -42,66 +43,82 @@ WIRE_RENAMES = {"terminal": "shell_exec"}
 CORE_TOOLS = ("terminal", "read_file", "write_file", "patch",
               "search_files", "memory", "clarify", "web_search")
 META_TOOLS = ("branch_search", "branch_describe", "branch_call")
-_MAX_BODY = 8 * 1024 * 1024
-_MAX_PARKED = 32
 # Answered/errored calls are kept only as bounded idempotency
 # tombstones for the current prompt generation; begin_prompt prunes
 # the previous generation so a stale call id can never replay an old
 # result (or permanently consume the parked-call budget / 429).
 _MAX_TOMBSTONES = 256
-_MAX_CALL_ID = 256
-_MAX_SESSION_ID = 256
-# Parallel tool calls arrive as separate executor invocations with no
-# batch-complete signal.  Collect a batch with a short quiet window;
-# a call arriving after the batch returned stays parked and is
-# returned on the next Hermes turn, so nothing is lost or duplicated.
-_BATCH_QUIET_SECONDS = 0.25
+# Parallel batch completion uses ACP tool_call pending updates: wait
+# for announced siblings, never an invented quiet window/cap.
 
 
 def _short(value):
     return hashlib.sha256(str(value or "").encode()).hexdigest()[:12]
 
 
+# Keywords whose value is itself a schema (recurse), whose value is a
+# map of name -> schema, or a list of schemas. Everything else --
+# default/const/enum/examples of literal values, bounds, patterns,
+# required lists -- is data, passed verbatim: recursing into a
+# default/const/enum value corrupts it (a dict default gained
+# type/properties, enum members were rewritten as schemas).
+_SLIM_SCHEMA_KEYS = frozenset({
+    "items", "additionalProperties", "contains", "not", "if", "then",
+    "else", "propertyNames", "additionalItems", "unevaluatedItems",
+    "unevaluatedProperties", "contentSchema"})
+_SLIM_MAP_KEYS = frozenset({
+    "properties", "patternProperties", "$defs", "definitions",
+    "dependentSchemas"})
+_SLIM_LIST_KEYS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+
+
 def _slim_schema(schema, depth=0):
-    """Slim copy: structure/types/required/enum kept, examples and
-    other bulky annotation keys dropped. Descriptions stay FULL:
-    truncating them to a first sentence/60 chars removed exactly
-    the operating guidance that prevents misuse (live 2026-12-16:
-    shell_exec lost Hermes' background-server guidance and the
-    model backgrounded with `&` instead of background=true).
-    Names/descriptions remain meaningful; only redundancy is pruned."""
-    if not isinstance(schema, dict) or depth > 6:
+    """Compact copy preserving validation semantics.
+
+    Only examples are pruned; descriptions and every schema keyword
+    survive at any depth. Recursion follows schema-bearing keywords
+    only; literal-valued keywords (default/const/enum) pass verbatim.
+    Cutting semantics made OpenCode validate a different contract
+    than Hermes advertised."""
+    if isinstance(schema, bool):
+        return schema
+    if not isinstance(schema, dict):
         return {"type": "object", "properties": {}} if depth == 0 else {}
     out = {}
-    for key in ("type", "required", "enum", "const", "additionalProperties",
-                "minimum", "maximum", "minLength", "maxLength",
-                "minItems", "maxItems", "pattern", "format"):
-        if key in schema:
-            out[key] = schema[key]
-    desc = str(schema.get("description") or "").strip()
-    if desc:
-        out["description"] = desc
-    if isinstance(schema.get("properties"), dict):
-        out["properties"] = {
-            k: _slim_schema(v, depth + 1)
-            for k, v in schema["properties"].items()
-            if isinstance(v, dict)}
-    if isinstance(schema.get("items"), dict):
-        out["items"] = _slim_schema(schema["items"], depth + 1)
-    for key in ("anyOf", "oneOf", "allOf"):
-        if isinstance(schema.get(key), list):
+    for key, value in schema.items():
+        if key in ("examples", "example"):
+            continue
+        if key in _SLIM_SCHEMA_KEYS and isinstance(value, (dict, bool)):
+            out[key] = _slim_schema(value, depth + 1)
+        elif key in _SLIM_MAP_KEYS and isinstance(value, dict):
+            out[key] = {k: _slim_schema(v, depth + 1)
+                        if isinstance(v, (dict, bool)) else v
+                        for k, v in value.items()}
+        elif key in _SLIM_LIST_KEYS and isinstance(value, list):
             out[key] = [_slim_schema(v, depth + 1)
-                        for v in schema[key] if isinstance(v, dict)]
+                        if isinstance(v, (dict, bool)) else v
+                        for v in value]
+        elif key == "items" and isinstance(value, list):
+            out[key] = [_slim_schema(v, depth + 1)
+                        if isinstance(v, (dict, bool)) else v
+                        for v in value]
+        else:
+            out[key] = value
     if depth == 0:
         out.setdefault("type", "object")
         out.setdefault("properties", {})
     return out
 
-
 def validate_arguments(arguments, schema, path="arguments"):
     """JSON-schema subset validation; returns error string or None.
     Unknown keywords are ignored (never reject on schema features
-    this subset does not understand)."""
+    this subset does not understand). Boolean schemas are real:
+    False rejects everything (incl. via not:false / properties
+    values), True accepts everything."""
+    if schema is False:
+        return f"{path} is not allowed"
+    if schema is True:
+        return None
     if not isinstance(schema, dict):
         return None
     if "const" in schema and arguments != schema["const"]:
@@ -115,11 +132,25 @@ def validate_arguments(arguments, schema, path="arguments"):
             if err:
                 return err
     for key in ("anyOf", "oneOf"):
-        subs = schema.get(key)
-        if isinstance(subs, list) and subs:
-            if all(validate_arguments(arguments, sub, path)
-                   for sub in subs if isinstance(sub, dict)):
+        subs = [sub for sub in schema.get(key) or []
+                if isinstance(sub, (dict, bool))]
+        if subs:
+            matches = sum(validate_arguments(arguments, sub, path) is None
+                          for sub in subs)
+            if key == "anyOf" and matches == 0:
                 return f"{path} matches no allowed schema"
+            if key == "oneOf" and matches != 1:
+                return f"{path} must match exactly one allowed schema"
+    if isinstance(schema.get("not"), (dict, bool)) and \
+            validate_arguments(arguments, schema["not"], path) is None:
+        return f"{path} matches a forbidden schema"
+    if isinstance(schema.get("if"), (dict, bool)):
+        branch = "then" if validate_arguments(
+            arguments, schema["if"], path) is None else "else"
+        if isinstance(schema.get(branch), (dict, bool)):
+            err = validate_arguments(arguments, schema[branch], path)
+            if err:
+                return err
     typ = schema.get("type")
     types = typ if isinstance(typ, list) else [typ] if typ else []
     def _is(t, v):
@@ -127,33 +158,76 @@ def validate_arguments(arguments, schema, path="arguments"):
                 "array": isinstance(v, list),
                 "string": isinstance(v, str),
                 "boolean": isinstance(v, bool),
-                "integer": isinstance(v, int) and not isinstance(v, bool),
+                "integer": (isinstance(v, int) and not isinstance(v, bool))
+                or (isinstance(v, float) and v.is_integer()),
                 "number": isinstance(v, (int, float))
                 and not isinstance(v, bool),
                 "null": v is None}.get(t, True)
     if types and not any(_is(t, arguments) for t in types):
         return f"{path} must be {'/'.join(map(str, types))}"
+    if isinstance(arguments, (int, float)) and not isinstance(arguments, bool):
+        for key, op in (("minimum", lambda a, b: a >= b),
+                        ("maximum", lambda a, b: a <= b),
+                        ("exclusiveMinimum", lambda a, b: a > b),
+                        ("exclusiveMaximum", lambda a, b: a < b)):
+            bound = schema.get(key)
+            if isinstance(bound, (int, float)) and not op(arguments, bound):
+                return f"{path} violates {key} {bound}"
+        multiple = schema.get("multipleOf")
+        if isinstance(multiple, (int, float)) and multiple:
+            quotient = arguments / multiple
+            if abs(quotient - round(quotient)) > 1e-9:
+                return f"{path} must be a multiple of {multiple}"
+    if isinstance(arguments, str):
+        if isinstance(schema.get("minLength"), int) and len(arguments) < schema["minLength"]:
+            return f"{path} is too short"
+        if isinstance(schema.get("maxLength"), int) and len(arguments) > schema["maxLength"]:
+            return f"{path} is too long"
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str):
+            try:
+                if not re.search(pattern, arguments):
+                    return f"{path} does not match pattern {pattern}"
+            except re.error:
+                pass
     if isinstance(arguments, dict):
         for req in schema.get("required") or []:
             if req not in arguments:
                 return f"{path}.{req} is required"
         props = schema.get("properties") or {}
-        if schema.get("additionalProperties") is False:
+        additional = schema.get("additionalProperties")
+        if additional is False:
             extra = set(arguments) - set(props)
             if extra:
                 return f"{path} has unknown fields {sorted(extra)}"
+        dependent = schema.get("dependentRequired") or {}
+        if isinstance(dependent, dict):
+            for key, required in dependent.items():
+                if key in arguments:
+                    for req in required or []:
+                        if req not in arguments:
+                            return f"{path}.{req} is required with {key}"
         for key, value in arguments.items():
-            if key in props:
-                err = validate_arguments(value, props[key],
+            subschema = props.get(key, additional if isinstance(
+                additional, (dict, bool)) else None)
+            if subschema is not None:
+                err = validate_arguments(value, subschema,
                                          f"{path}.{key}")
                 if err:
                     return err
-    if isinstance(arguments, list) and isinstance(schema.get("items"), dict):
+    if isinstance(arguments, list):
+        if isinstance(schema.get("minItems"), int) and len(arguments) < schema["minItems"]:
+            return f"{path} has too few items"
+        if isinstance(schema.get("maxItems"), int) and len(arguments) > schema["maxItems"]:
+            return f"{path} has too many items"
+        items = schema.get("items")
         for i, value in enumerate(arguments):
-            err = validate_arguments(value, schema["items"],
-                                     f"{path}[{i}]")
-            if err:
-                return err
+            subschema = (items[i] if isinstance(items, list) and i < len(items)
+                         else items if isinstance(items, (dict, bool)) else None)
+            if subschema is not None:
+                err = validate_arguments(value, subschema, f"{path}[{i}]")
+                if err:
+                    return err
     return None
 
 
@@ -188,7 +262,10 @@ def exposed_tools(tools, tool_choice=None, catalog="compact"):
     if isinstance(tool_choice, dict):
         function = tool_choice.get("function")
         forced = (function.get("name") if isinstance(function, dict)
-                  else function or tool_choice.get("name"))
+                  else function if isinstance(function, str)
+                  else tool_choice.get("name"))
+        if not isinstance(forced, str) or not forced:
+            forced = None
     # Wire names must stay unique: if Hermes also offers a real
     # shell_exec tool, terminal takes shell_exec_2 rather than
     # colliding (collision would silently drop one tool).
@@ -217,13 +294,15 @@ def exposed_tools(tools, tool_choice=None, catalog="compact"):
             parameters = {"type": "object", "properties": {}}
         seen.add(name)
         wire_base = WIRE_RENAMES.get(name, name)
+        wire_base = re.sub(r"[^A-Za-z0-9_-]", "_", wire_base) or "tool"
+        if wire_base == "execute":
+            wire_base = "execute_tool"
         suffix = 2
-        while wire_base in offered and wire_base != name:
-            wire_base = f"{WIRE_RENAMES[name]}_{suffix}"
+        while wire_base in wire_seen or (
+                wire_base in offered and wire_base != name):
+            wire_base = f"{re.sub(r'[^A-Za-z0-9_-]', '_', WIRE_RENAMES.get(name, name))}_{suffix}"
             suffix += 1
         wire_name = TOOL_PREFIX + wire_base
-        if wire_name in wire_seen:
-            continue
         wire_seen.add(wire_name)
         exposed.append({
             "name": name,
@@ -261,8 +340,10 @@ def exposed_tools(tools, tool_choice=None, catalog="compact"):
         ]
         for meta_name, desc, params in meta:
             wire_name = TOOL_PREFIX + meta_name
-            if wire_name in wire_seen:
-                continue
+            suffix = 2
+            while wire_name in wire_seen:
+                wire_name = f"{TOOL_PREFIX}{meta_name}_{suffix}"
+                suffix += 1
             wire_seen.add(wire_name)
             exposed.append({"name": meta_name, "wire_name": wire_name,
                             "description": desc, "parameters": params,
@@ -271,13 +352,14 @@ def exposed_tools(tools, tool_choice=None, catalog="compact"):
 
 
 class ParkedCall:
-    __slots__ = ("call_id", "session_id", "name", "arguments", "event",
-                 "result", "error", "returned", "answered", "arrived",
-                 "generation")
+    __slots__ = ("call_id", "hermes_id", "session_id", "name", "arguments",
+                 "event", "result", "error", "returned", "answered",
+                 "arrived", "generation")
 
     def __init__(self, call_id, session_id, name, arguments,
                  generation=0):
         self.call_id = call_id
+        self.hermes_id = None
         self.session_id = session_id
         self.name = name
         self.arguments = arguments
@@ -306,6 +388,7 @@ class CompanionServer:
         self._calls = {}         # (session_id, call_id) -> ParkedCall
         self._generations = {}   # session_id -> prompt generation
         self._aborted = set()    # (session_id, generation) aborted
+        self._pending_tool_ids = {}  # session_id -> set[call_id]
         self._closed = False
         outer = self
 
@@ -354,8 +437,8 @@ class CompanionServer:
                     length = int(self.headers.get("Content-Length") or 0)
                 except ValueError:
                     length = -1
-                if length < 0 or length > _MAX_BODY:
-                    return self._send(413, {"error": "body too large"})
+                if length < 0:
+                    return self._send(400, {"error": "invalid length"})
                 try:
                     payload = json.loads(self.rfile.read(length) or b"{}")
                 except ValueError:
@@ -406,6 +489,18 @@ class CompanionServer:
             self._cond.notify_all()
         return exposed
 
+    def note_tool_update(self, session_id, call_id, status):
+        """ACP tool_call/update sibling signal for batch completion."""
+        if not session_id or not call_id:
+            return
+        with self._cond:
+            pending = self._pending_tool_ids.setdefault(session_id, set())
+            if status in ("completed", "failed", "cancelled"):
+                pending.discard(call_id)
+            else:
+                pending.add(call_id)
+            self._cond.notify_all()
+
     def set_active_sid(self, sid):
         with self._cond:
             self._active_sid = sid
@@ -443,6 +538,10 @@ class CompanionServer:
                 elif call.generation != generation:
                     call.error = "stale parked call from a previous prompt"
                     call.event.set()
+            # Announced-but-unparked ids belong to the previous
+            # prompt; keeping them makes wait_batch wait for
+            # siblings that will never park in this generation.
+            self._pending_tool_ids.pop(session_id, None)
             if session_id:
                 self._active_sid = session_id
             self._prune_locked()
@@ -469,12 +568,9 @@ class CompanionServer:
         call_id = payload.get("callID")
         session_id = payload.get("sessionID")
         arguments = payload.get("input")
-        if (not isinstance(wire, str)
-                or not wire or len(wire) > 140
+        if (not isinstance(wire, str) or not wire
                 or not isinstance(call_id, str) or not call_id
-                or len(call_id) > _MAX_CALL_ID
-                or not isinstance(session_id, str)
-                or len(session_id) > _MAX_SESSION_ID):
+                or not isinstance(session_id, str)):
             return 400, {"error": "invalid call identity"}
         if not isinstance(arguments, dict):
             return 400, {"error": "tool input must be an object"}
@@ -501,7 +597,7 @@ class CompanionServer:
                 if name == "branch_search":
                     query = str(arguments.get("query") or "").lower()
                     hits = [{"name": m["name"],
-                             "description": m["description"][:120]}
+                             "description": m["description"]}
                             for m in manifest
                             if query in m["name"].lower()
                             or query in m["description"].lower()]
@@ -551,10 +647,6 @@ class CompanionServer:
                     # begin_prompt did not prune (session switch):
                     # replace it, never replay its result/error.
                     del self._calls[(session_id, call_id)]
-                live = [c for c in self._calls.values()
-                        if not c.answered and not c.error]
-                if len(live) >= _MAX_PARKED:
-                    return 429, {"error": "too many parked calls"}
                 call = ParkedCall(call_id, session_id, name, arguments,
                                   generation=generation)
                 self._calls[(session_id, call_id)] = call
@@ -568,18 +660,22 @@ class CompanionServer:
         call.event.wait()
         if call.error:
             return 409, {"error": call.error}
+        if isinstance(call.result, dict):
+            return 200, call.result
         return 200, {"output": call.result if call.result is not None else ""}
 
-    def wait_batch(self, deadline, cancelled=None, session_id=None):
+    def wait_batch(self, deadline, cancelled=None, session_id=None, done=None):
         """Wait for the next unreturned parked batch.
 
         Returns list[ParkedCall] (possibly empty on deadline/cancel/
-        abort).  The caller races this against prompt completion.
-        Only calls for session_id (when given) are returned, so a
-        fork batch can never be handed to the main turn or vice
-        versa.  The parallel quiet window is capped from the first
-        call's arrival: trickling siblings cannot extend the batch
-        (and the segment) indefinitely."""
+        abort).  Only calls for session_id (when given) are
+        returned, so a fork batch can never be handed to the main
+        turn or vice versa.  There is no quiet window: once calls
+        are parked, the batch waits only for ACP-announced siblings
+        (tool_call updates not yet parked) and only until the
+        caller's deadline, which is the real segment deadline --
+        the caller races prompt completion by re-checking it when
+        this returns empty, and cancellation/abort wake the wait."""
         def ready_locked():
             return [c for c in self._calls.values()
                     if not c.returned and not c.answered and not c.error
@@ -591,22 +687,24 @@ class CompanionServer:
                     return []
                 if cancelled is not None and cancelled.is_set():
                     return []
+                if session_id is not None and (
+                        session_id,
+                        self._generations.get(session_id, 0)) in self._aborted:
+                    return []
                 ready = ready_locked()
+                if done is not None and done.is_set() and not ready:
+                    return []
                 if ready:
-                    first = min(c.arrived for c in ready)
-                    quiet_until = min(
-                        deadline, first + _BATCH_QUIET_SECONDS)
-                    while time.monotonic() < quiet_until:
-                        self._cond.wait(
-                            max(0.0, quiet_until - time.monotonic()))
-                        if self._closed or (
-                                cancelled is not None
-                                and cancelled.is_set()):
-                            return []
-                        ready = ready_locked()
-                        if not ready:
-                            break  # aborted/delivered during quiet
-                    if not ready:
+                    pending = set(self._pending_tool_ids.get(
+                        session_id, ())) if session_id else set()
+                    ready_ids = {c.call_id for c in ready}
+                    # Wait only for ACP-announced siblings not yet
+                    # parked; no invented quiet window. Native tool
+                    # updates clear pending on completion/failure.
+                    if pending - ready_ids and time.monotonic() < deadline \
+                            and not (done is not None and done.is_set()):
+                        self._cond.wait(min(
+                            0.1, max(0.0, deadline - time.monotonic())))
                         continue
                     ready.sort(key=lambda c: c.arrived)
                     for call in ready:
@@ -646,7 +744,10 @@ class CompanionServer:
             return matches[0] if len(matches) == 1 else None
 
     def deliver(self, results, session_id=None):
-        """Deliver Hermes tool results {call_id: text}.  Each call is
+        """Deliver Hermes tool results {call_id: text|structured}.
+        Structured = {"output": str, "content": [text|file parts]}
+        (native vision tool-result lane: file part uri is a data URL).
+        Each call is
         answered at most once; unknown/duplicate ids are reported, not
         silently re-executed.  Returns (delivered, unknown)."""
         delivered, unknown = [], []
@@ -658,11 +759,15 @@ class CompanionServer:
                 if call is None or call.answered or call.error:
                     unknown.append(call_id)
                     continue
-                call.result = text if isinstance(text, str) else json.dumps(
+                call.result = text if isinstance(text, (str, dict)) else json.dumps(
                     text, ensure_ascii=False, default=str)
                 call.answered = True
                 call.event.set()
                 delivered.append(call_id)
+                pending = self._pending_tool_ids.get(
+                    session_id or call.session_id)
+                if pending is not None:
+                    pending.discard(call_id)
                 _LOG.info("opencode-bridge path=companion-deliver "
                           "call_hash=%s", _short(call_id))
             self._prune_locked()
@@ -682,6 +787,9 @@ class CompanionServer:
                 self._aborted.add(
                     (session_id,
                      self._generations.get(session_id, 0)))
+                self._pending_tool_ids.pop(session_id, None)
+            else:
+                self._pending_tool_ids.clear()
             for call in self._calls.values():
                 if session_id is not None and call.session_id \
                         not in (session_id, ""):
@@ -794,7 +902,19 @@ export default Plugin.define({
               })
               const payload = await response.json().catch(() => ({}))
               if (!response.ok) throw new Error(payload.error || ("hermes companion call failed: " + response.status))
-              return { output: typeof payload.output === "string" ? payload.output : JSON.stringify(payload.output ?? "") }
+              const output = typeof payload.output === "string" ? payload.output : JSON.stringify(payload.output ?? "")
+              // Native vision lane: structured content parts beside
+              // the string output. Only text and file data-URL parts
+              // pass (OpenCode Tool.Content shape); anything else is
+              // dropped rather than failing the tool call.
+              if (Array.isArray(payload.content)) {
+                const content = payload.content.filter((part) =>
+                  part && ((part.type === "text" && typeof part.text === "string") ||
+                    (part.type === "file" && typeof part.uri === "string" &&
+                     part.uri.startsWith("data:") && typeof part.mime === "string")))
+                if (content.length) return { output, content }
+              }
+              return { output }
             } finally {
               if (context && context.signal) context.signal.removeEventListener("abort", onAbort)
             }

@@ -312,7 +312,7 @@ class StdioTests(unittest.TestCase):
         result = self.complete(self.use())
         self.assertEqual(result.choices[0].message.content, "FAKE_ACP_OK")
         self.assertEqual(result.model, constants.DEFAULT_MODEL)
-        self.assertIsNone(result.usage)
+        self.assertEqual(result.usage.prompt_tokens, 14)
 
     def test_model_discovery_includes_paid_models_encoded(self):
         models = self.use().list_models(timeout_seconds=5)
@@ -335,13 +335,13 @@ class StdioTests(unittest.TestCase):
         self.assertEqual(message.tool_calls[0].function.name, "check_connection")
         self.assertIn("I should check the workspace first", message.reasoning_content)
 
-    def test_stream_shape_has_unknown_usage(self):
+    def test_stream_shape_has_usage(self):
         result = list(self.complete(self.use(), stream=True))
         contents = [c.choices[0].delta.content for c in result
                     if c.choices[0].delta.content]
         self.assertEqual("".join(contents), "FAKE_ACP_OK")
         self.assertEqual(result[-1].choices[0].finish_reason, "stop")
-        self.assertIsNone(result[-1].usage)
+        self.assertEqual(result[-1].usage.prompt_tokens, 14)
 
     def test_unconfirmed_model_never_sends_prompt(self):
         with self.assertRaisesRegex(RuntimeError, "did not confirm"):

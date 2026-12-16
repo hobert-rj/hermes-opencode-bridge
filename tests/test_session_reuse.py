@@ -111,7 +111,11 @@ class SessionReuseTests(unittest.TestCase):
         self.call([{"role": "user", "content": "aux one"}], scope=None)
         self.call([{"role": "user", "content": "aux two"}], scope=None)
         sessions = [r for r in self.records() if r["event"] == "session/new"]
-        self.assertEqual(len(sessions), 2)
+        # Warm aux pool: spawn session + reset after each call;
+        # second call reuses subprocess, prompts never share a sid.
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len(sessions), 3)
+        self.assertNotEqual(prompts[0]["session"], prompts[1]["session"])
         self.assertEqual(len(acp._POOL), 0)
 
     def test_background_review_forks_never_pollutes_main(self):
@@ -329,12 +333,16 @@ class WorkspaceIsolationTests(unittest.TestCase):
             self.assertTrue((Path(cwd) / "bridge-session.json").exists())
 
     def test_stateless_call_deletes_session_and_workspace(self):
+        # Warm pool reset: used sid deleted, fresh sid ready, the
+        # stateless workspace is retained only for the warm conn.
         self.call([{"role": "user", "content": "aux"}], scope=None)
         news = [r for r in self.records() if r["event"] == "session/new"]
         deletes = [r for r in self.records() if r["event"] == "session/delete"]
-        self.assertEqual(len(news), 1)
-        self.assertEqual([d["session"] for d in deletes], [news[0]["session"]])
-        self.assertFalse(Path(news[0]["cwd"]).exists())
+        prompts = [r for r in self.records() if r["event"] == "prompt"]
+        self.assertEqual(len(news), 2)
+        self.assertEqual([d["session"] for d in deletes],
+                         [prompts[0]["session"]])
+        self.assertNotEqual(news[1]["session"], prompts[0]["session"])
 
     def test_data_home_platforms(self):
         env = {"HOME": "/home/u", "USERPROFILE": r"C:\Users\u",
