@@ -238,6 +238,7 @@ class EndToEndMediaTests(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        acp.drain_aux_pool()
         self.tmp.cleanup()
 
     def client(self, scenario="normal"):

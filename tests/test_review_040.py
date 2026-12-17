@@ -61,9 +61,9 @@ class ConstantsProfileTests(unittest.TestCase):
     def test_process_base_url_and_version(self):
         self.assertEqual(constants.BASE_URL, "process://opencode-bridge")
         self.assertEqual(constants.LEGACY_BASE_URL, "acp://opencode-bridge")
-        self.assertEqual(constants.VERSION, "0.5.4")
+        self.assertEqual(constants.VERSION, "0.5.5")
         self.assertFalse(hasattr(constants, "COMPANION_MODE"))
-        self.assertIn("version: 0.5.4",
+        self.assertIn("version: 0.5.5",
                       (ROOT / "plugin.yaml").read_text())
 
     def test_resolve_mode_empty_and_boolean_spellings(self):
@@ -281,6 +281,7 @@ class ClientReviewTests(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        acp.drain_aux_pool()
         self.tmp.cleanup()
 
     def client(self, scenario="normal", mode=None):

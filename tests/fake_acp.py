@@ -131,6 +131,43 @@ while True:
         result = {}; log({"event": method, "session": request["params"]["sessionId"]})
     elif method == "session/set_config_option":
         params = request["params"]
+        # Stale pooled sid: OpenCode require() error shape
+        # (error.ts invalidParams data={sessionId}).
+        _first_sid = None
+        if SCENARIO == "gone-configure-switch" and LOG:
+            try:
+                for _line in open(LOG, encoding="utf-8"):
+                    _rec = json.loads(_line)
+                    if _rec.get("event") == "session/new":
+                        _first_sid = _rec.get("session")
+                        break
+            except OSError:
+                pass
+        if SCENARIO == "gone-configure-switch" \
+                and params["configId"] == "model" \
+                and params["value"] != MODEL \
+                and params["sessionId"] == _first_sid:
+            send({"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32602,
+                "message": "Invalid params: session not found: " + params["sessionId"],
+                "data": {"sessionId": params["sessionId"]}}})
+            continue
+        if SCENARIO == "model-not-found" \
+                and params["configId"] == "model" \
+                and params["value"] != MODEL:
+            send({"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32602,
+                "message": "Invalid params: model not found: " + params["value"],
+                "data": {"modelId": params["value"]}}})
+            continue
+        if SCENARIO == "gone-configure-once":
+            globals()["CONFIGURES_SEEN"] = globals().get("CONFIGURES_SEEN", 0) + 1
+            if CONFIGURES_SEEN == 4:  # 2nd aux call, first configure
+                send({"jsonrpc": "2.0", "id": rid, "error": {
+                    "code": -32602,
+                    "message": "Invalid params: session not found: " + params["sessionId"],
+                    "data": {"sessionId": params["sessionId"]}}})
+                continue
         if not ((SCENARIO == "unconfirmed-model" and params["configId"] == "model")
                 or (SCENARIO == "unconfirmed-effort" and params["configId"] == "effort")):
             values[params["configId"]] = params["value"]
@@ -175,6 +212,20 @@ while True:
                 # main loop (in order) and keep waiting for cancel;
                 # never steal/drop a later prompt frame.
                 _pending.append(line)
+            continue
+        if SCENARIO == "gone-prompt-continue" \
+                and request["params"]["prompt"][0]["text"] == "continue":
+            send({"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32602,
+                "message": "Invalid params: session not found: " + request["params"]["sessionId"],
+                "data": {"sessionId": request["params"]["sessionId"]}}})
+            continue
+        if SCENARIO == "gone-fork-prompt" \
+                and request["params"]["sessionId"].endswith("-fork"):
+            send({"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32602,
+                "message": "Invalid params: session not found: " + request["params"]["sessionId"],
+                "data": {"sessionId": request["params"]["sessionId"]}}})
             continue
         if SCENARIO == "exit":
             sys.exit(3)

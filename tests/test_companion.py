@@ -52,6 +52,7 @@ class CompanionTests(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        acp.drain_aux_pool()
         self.tmp.cleanup()
 
     def client(self, scenario="normal"):
@@ -159,6 +160,40 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(
             final.choices[0].delta.tool_calls[0].function.name,
             "check_connection")
+
+    def test_reasoning_once_canonical_carrier_not_content(self):
+        chunks = list(self.call(
+            [{"role": "user", "content": "check it"}], stream=True))
+        self.assertEqual("".join(
+            c.choices[0].delta.reasoning_content or "" for c in chunks),
+            "checking")
+        self.assertTrue(all(
+            c.choices[0].delta.reasoning is None for c in chunks))
+        self.assertNotIn("checking", "".join(
+            c.choices[0].delta.content or "" for c in chunks))
+        call = chunks[-1].choices[0].delta.tool_calls[0]
+        messages = [
+            {"role": "user", "content": "check it"},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": call.id, "type": "function",
+                             "function": {"name": call.function.name,
+                                          "arguments": call.function.arguments}}]},
+            {"role": "tool", "tool_call_id": call.id,
+             "content": "all good"}]
+        final = list(self.call(messages, stream=True))
+        self.assertEqual("".join(
+            c.choices[0].delta.content or "" for c in final),
+            "COMPANION_RESULT:all good")
+        self.assertEqual("".join(
+            c.choices[0].delta.reasoning_content or "" for c in final), "")
+        result = self.call(
+            [{"role": "user", "content": "hi"}], scenario="thought",
+            scope="scope-thought")
+        self.assertEqual(result.choices[0].message.content, "FAKE_ACP_OK")
+        self.assertEqual(
+            result.choices[0].message.reasoning_content,
+            "private planning")
+        self.assertIsNone(result.choices[0].message.reasoning)
 
     def test_workspace_seeds_plugin_and_policy(self):
         self.call([{"role": "user", "content": "hi"}], scenario="normal")

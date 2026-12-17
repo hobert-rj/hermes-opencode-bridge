@@ -224,6 +224,38 @@ _GONE_RE = re.compile(
     r"does not belong to cwd", re.IGNORECASE)  # no "invalid session": OpenCode error.ts never emits it
 
 
+def _session_gone(exc, sid=None):
+    """True only for OpenCode's session-not-found / cwd-mismatch
+    error (cli/src/acp/error.ts: invalidParams with
+    data={sessionId} and detail "session not found: <sid>", or
+    "session <sid> does not belong to cwd: ...").  Configure also
+    raises "model/effort/mode not found" with data={modelId} etc:
+    those must never read as a stale session, or a model switch
+    to a vanished model would reseed and mask the real error.
+    A pooled session can go stale under a live subprocess (deleted
+    in the GUI, pruned, pending-delete flushed by a sibling): ACP
+    require() checks the subprocess's attached map, so configure/
+    prompt/fork then fail exactly like resume does."""
+    if not isinstance(exc, _AcpRpcError):
+        return False
+    data_sid = exc.data.get("sessionId")
+    if sid is not None and data_sid not in (None, sid):
+        return False
+    detail = exc.detail or ""
+    if data_sid and (sid is None or data_sid == sid):
+        return bool(re.search(
+            r"session not found|does not belong to cwd",
+            detail, re.IGNORECASE))
+    if sid:
+        return bool(re.search(
+            r"session not found: " + re.escape(sid) + r"\b|"
+            r"session " + re.escape(sid) + r" does not belong to cwd",
+            detail, re.IGNORECASE))
+    return bool(re.search(
+        r"session not found|does not belong to cwd",
+        detail, re.IGNORECASE))
+
+
 def _definitively_gone(exc, unsupported_ok=False):
     """True only when an ACP error proves the session does not exist.
     For resume, method-unsupported (-32601) also counts: the session
@@ -3986,14 +4018,36 @@ class OpenCodeBridgeClient:
                         "OpenCode ACP timed out during aux total deadline; "
                         "connection marked dead")
                 return left
-            t0 = time.monotonic()
-            self._configure(conn, canonical, effort, remaining())
-            conn._stage("configure", t0)
-            t0 = time.monotonic()
-            outcome = self._prompt_on(
-                conn, prompt, remaining(), tools=None,
-                model=canonical, effort=effort, media_messages=messages)
-            conn._stage("prompt", t0)
+            for attempt in range(2):
+                try:
+                    t0 = time.monotonic()
+                    self._configure(conn, canonical, effort, remaining())
+                    conn._stage("configure", t0)
+                    t0 = time.monotonic()
+                    outcome = self._prompt_on(
+                        conn, prompt, remaining(), tools=None,
+                        model=canonical, effort=effort,
+                        media_messages=messages)
+                    conn._stage("prompt", t0)
+                    break
+                except BaseException as exc:
+                    if attempt or not _session_gone(exc, conn.sid) \
+                            or self._is_cancelled(token):
+                        raise
+                    # Warm aux sid deleted under the subprocess:
+                    # require() failed pre-admission.  Reset to a
+                    # fresh session on the same subprocess and
+                    # retry once within the same total deadline.
+                    result = conn.request(
+                        "session/new",
+                        {"cwd": conn.workspace, "mcpServers": []},
+                        remaining())
+                    if not isinstance(result.get("sessionId"), str) \
+                            or not result["sessionId"]:
+                        raise RuntimeError(
+                            "OpenCode ACP did not return a session ID")
+                    conn.session = result
+                    conn.sid = result["sessionId"]
             success = True
             _LOG.info("opencode-bridge aux-stage model=%s total_ms=%d %s",
                       canonical, int((time.monotonic() - started) * 1000),
@@ -4058,8 +4112,12 @@ class OpenCodeBridgeClient:
                     effort=effort if model else pooled.effort,
                     media_messages=delta)
             except BaseException as exc:
-                if getattr(exc, "_bridge_pre_prompt", False):
-                    raise  # media gate: nothing sent, keep it exact
+                if getattr(exc, "_bridge_pre_prompt", False) \
+                        or _session_gone(exc, fork_sid):
+                    # Media gate, or fork sid gone before prompt
+                    # admission: nothing sent/billed, caller may
+                    # run the stateless first prompt safely.
+                    raise
                 # Prompt may have landed/billed: caller must not run a
                 # second stateless prompt for the same Hermes turn.
                 # Preserve structured attrs so Hermes classification
@@ -4644,7 +4702,28 @@ class OpenCodeBridgeClient:
                     getattr(pooled, "candidate_prompt_format", None) != _PROMPT_FORMAT),
                 on_dispatch=mark_at_dispatch,
                 full_transcript=full_transcript)
-        except BaseException:
+        except BaseException as exc:
+            if _session_gone(exc, conn.sid) \
+                    and not self._is_cancelled(self._current_token()):
+                # Candidate deleted under its live subprocess:
+                # require() failed pre-admission.  Pending-delete
+                # the stale candidate and seed a fresh candidate
+                # with the full transcript; main stays intact and
+                # no provider fallback is triggered.
+                conn.busy = False
+                self._adopt_conn(conn)
+                if not conn.close(delete_session=True,
+                                  remove_workspace=False):
+                    self._pending_delete(pooled, conn.sid)
+                pooled.clear_candidate()
+                _diag("candidate-session-gone-reseed", pooled.scope,
+                      pooled.hermes_session_id, len(incoming), conn.sid)
+                return self._seed_candidate(
+                    pooled, model=None,
+                    canonical_model=canonical_model,
+                    messages=messages, incoming=incoming, tools=tools,
+                    tool_choice=tool_choice,
+                    timeout_seconds=timeout_seconds, effort=effort)
             if dispatched:
                 # Candidate died/failed mid-delta (steering
                 # interrupt): keep candidate + in-flight
@@ -5214,7 +5293,25 @@ class OpenCodeBridgeClient:
                     format_changed=(
                         getattr(pooled, "prompt_format", None) != _PROMPT_FORMAT),
                     on_dispatch=mark_at_dispatch)
-            except BaseException:
+            except BaseException as exc:
+                if _session_gone(exc, pooled.conn.sid) \
+                        and not self._is_cancelled(
+                            self._current_token()):
+                    # Stale pooled sid (deleted/pruned under the
+                    # live subprocess): configure/prompt require()
+                    # failed before admission, so nothing was sent
+                    # or billed.  Reseed a replacement main with
+                    # the full transcript in this same turn instead
+                    # of surfacing provider failure -> Hermes
+                    # fallback to another provider/model.
+                    _diag("session-gone-reseed", pooled.scope,
+                          pooled.hermes_session_id, len(incoming),
+                          pooled.conn.sid)
+                    return self._replace_dead_locked(
+                        pooled, key, canonical_model=canonical_model,
+                        messages=messages, incoming=incoming,
+                        tools=tools, tool_choice=tool_choice,
+                        timeout_seconds=timeout_seconds, effort=effort)
                 if not dispatched:
                     # Configure/media gate: nothing sent, prior
                     # binding/fingerprint untouched; a dead conn
@@ -5319,6 +5416,23 @@ class OpenCodeBridgeClient:
                         on_dispatch=mark_at_dispatch,
                         full_transcript=full_reseed)
                 except BaseException as exc:
+                    if _session_gone(exc, pooled.conn.sid) \
+                            and not self._is_cancelled(
+                                self._current_token()):
+                        # Main session deleted under the live
+                        # subprocess during steering recovery:
+                        # require() failed pre-admission, reseed
+                        # replacement main full transcript now.
+                        _diag("session-gone-reseed", pooled.scope,
+                              pooled.hermes_session_id, len(incoming),
+                              pooled.conn.sid)
+                        return self._replace_dead_locked(
+                            pooled, key,
+                            canonical_model=canonical_model,
+                            messages=messages, incoming=incoming,
+                            tools=tools, tool_choice=tool_choice,
+                            timeout_seconds=timeout_seconds,
+                            effort=effort)
                     if dispatched:
                         self._note_prompt_failure(pooled, pooled.conn)
                         if (isinstance(exc, RuntimeError)
@@ -5983,9 +6097,12 @@ class OpenCodeBridgeClient:
         finish = ("tool_calls" if calls else
                   "length" if stop_reason in ("max_tokens", "length") else
                   "content_filter" if stop_reason == "refusal" else "stop")
+        # Canonical reasoning carrier only: mirroring the same text
+        # in both reasoning and reasoning_content lets generic
+        # consumers sum aliases and render the thought twice.
         message = Record(role="assistant", content=content, tool_calls=calls,
                          refusal=content if stop_reason == "refusal" else None,
-                         reasoning=reasoning or None, reasoning_content=reasoning or None, reasoning_details=None)
+                         reasoning=None, reasoning_content=reasoning or None, reasoning_details=None)
         return Record(id="acp_" + uuid.uuid4().hex, object="chat.completion", created=int(time.time()), model=model,
                         choices=[Record(index=0, message=message, finish_reason=finish)],
                         usage=getattr(outcome, "usage", None))
@@ -6065,7 +6182,7 @@ class OpenCodeBridgeClient:
                     content=fragment if kind == "content" else None,
                     tool_calls=None,
                     reasoning_content=fragment if kind == "reasoning" else None,
-                    reasoning=fragment if kind == "reasoning" else None))
+                    reasoning=None))
             if "error" in result_box:
                 raise result_box["error"]
             result = result_box["result"]
@@ -6092,7 +6209,7 @@ class OpenCodeBridgeClient:
                         role="assistant", content=content or None,
                         tool_calls=deltas or None,
                         reasoning_content=reasoning or None,
-                        reasoning=reasoning or None),
+                        reasoning=None),
                     finish_reason=result.choices[0].finish_reason)],
                 usage=result.usage)
         except GeneratorExit:
